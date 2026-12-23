@@ -15,6 +15,7 @@ import { inputChips } from '../../services/input-chips';
  */
 
 const logger = createLogger('GeminiAdapter');
+const LEXICAL_INPUT = '[data-test-id="prompt-input"][data-lexical-editor="true"][contenteditable="true"]';
 
 export class GeminiAdapter extends BaseAdapterPlugin {
   readonly name = 'GeminiAdapter';
@@ -181,6 +182,34 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     this.geminiStylesInjected = false;
   }
 
+  private getLexicalInput(): HTMLElement | null {
+    return Array.from(document.querySelectorAll<HTMLElement>(LEXICAL_INPUT))
+      .find(input => input.getClientRects().length > 0) ?? null;
+  }
+
+  // Lexical reconciles direct textContent writes away. Paste through its editor
+  // and check the rendered result before allowing automatic submission.
+  private async pasteIntoLexical(input: HTMLElement, text: string): Promise<boolean> {
+    const before = input.innerText;
+    const payload = (before.trim() ? '\n' : '') + text;
+    input.focus();
+    const selection = window.getSelection();
+    if (!selection) return false;
+    selection.selectAllChildren(input);
+    selection.collapseToEnd();
+
+    const data = new DataTransfer();
+    data.setData('text/plain', payload);
+    input.dispatchEvent(new ClipboardEvent('paste', {
+      bubbles: true, cancelable: true, composed: true, clipboardData: data,
+    }));
+
+    // Adjacent Lexical paragraphs can add an extra newline to innerText.
+    const normalize = (value: string) => value.replace(/\r?\n+/g, '\n').trim();
+    await new Promise(resolve => setTimeout(resolve, 100));
+    return input.isConnected && normalize(input.innerText) === normalize(before + payload);
+  }
+
   /**
    * Insert text into the Gemini chat input field
    * Enhanced with better selector handling and event integration
@@ -193,11 +222,8 @@ export class GeminiAdapter extends BaseAdapterPlugin {
 
     this.context.logger.debug(`Attempting to insert text into Gemini chat input: ${text.substring(0, 50)}${text.length > 50 ? '...' : ''}`);
 
-    let targetElement: HTMLElement | null = null;
-
-    if (options?.targetElement) {
-      targetElement = options.targetElement;
-    } else {
+    let targetElement = options?.targetElement ?? this.getLexicalInput();
+    if (!targetElement) {
       // Try multiple selectors for better compatibility
       const selectors = this.getSelector('chatInput').split(', ');
       for (const selector of selectors) {
@@ -216,6 +242,16 @@ export class GeminiAdapter extends BaseAdapterPlugin {
     }
 
     try {
+      if (targetElement.matches(LEXICAL_INPUT)) {
+        const inserted = await this.pasteIntoLexical(targetElement, text);
+        if (inserted) {
+          this.emitExecutionCompleted('insertText', { text }, { success: true, method: 'lexical-paste' });
+        } else {
+          this.emitExecutionFailed('insertText', 'Gemini did not retain the pasted text');
+        }
+        return inserted;
+      }
+
       // Store the original value
       const originalValue = targetElement.textContent || '';
 
@@ -977,6 +1013,15 @@ export class GeminiAdapter extends BaseAdapterPlugin {
         this.context.logger.debug(`Found fallback insertion point: ${selector}`);
         return { container, insertAfter: null };
       }
+    }
+
+    // In the Lexical layout, the mode picker sits in the composer toolbar.
+    // Keep the popover outside the editable subtree and out of the picker button.
+    const form = this.getLexicalInput()?.closest('form');
+    const picker = form?.querySelector('button[data-test-id="bard-mode-menu-button"]');
+    if (picker) {
+      const anchor = picker.parentElement?.tagName === 'SPAN' ? picker.parentElement : picker;
+      if (anchor.parentElement) return { container: anchor.parentElement, insertAfter: anchor };
     }
 
     this.context.logger.debug('Could not find suitable insertion point for MCP popover');
