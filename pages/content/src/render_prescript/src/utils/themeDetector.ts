@@ -1176,12 +1176,27 @@ export function isDarkTheme(): boolean {
   return theme === 'dark';
 }
 
+/** Light or dark of what is really behind the element: Gemini keeps code blocks dark on its light theme. */
+function surfaceTheme(element: HTMLElement): ThemeMode | undefined {
+  if (!element.isConnected) return undefined;
+  for (let el = element.parentElement; el; el = el.parentElement) {
+    const [r, g, b, a = 1] = (getComputedStyle(el).backgroundColor.match(/^rgba?\((.+)\)$/)?.[1] ?? '')
+      .split(/[\s,/]+/)
+      .map(Number);
+    if (b === undefined || Number.isNaN(b) || a < 0.5) continue;
+    return 0.299 * r + 0.587 * g + 0.114 * b < 128 ? 'dark' : 'light';
+  }
+  return undefined;
+}
+
 /**
  * Apply theme class to an element based on detected theme
  * @param element The element to apply theme class to
  */
 export function applyThemeClass(element: HTMLElement): void {
-  const theme = detectTheme();
+  // Built before it is on the page: look again once its surroundings are known.
+  if (!element.isConnected) requestAnimationFrame(() => element.isConnected && applyThemeClass(element));
+  const theme = surfaceTheme(element) ?? detectTheme();
 
   // Remove existing theme classes
   element.classList.remove('theme-light', 'theme-dark', 'theme-system');

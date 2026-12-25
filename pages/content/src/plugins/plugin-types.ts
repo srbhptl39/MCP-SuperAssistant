@@ -89,7 +89,7 @@ export interface AdapterPlugin {
   cleanup(): Promise<void>;
 
   // Core functionality
-  insertText?(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string }): Promise<boolean>;
+  insertText?(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string; raw?: boolean }): Promise<boolean>;
   /** Pilot adapters return anchors for the input-chip UI; null/undefined = no chip support (raw insert). */
   getChipAnchors?(): ChipAnchors | null;
   submitForm?(options?: { formElement?: HTMLFormElement }): Promise<boolean>;

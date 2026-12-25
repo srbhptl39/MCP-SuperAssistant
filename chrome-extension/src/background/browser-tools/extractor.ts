@@ -28,6 +28,11 @@ export function extractReadableContent(
   const clean = (root: Element): string => {
     const clone = root.cloneNode(true) as Element;
     clone.querySelectorAll(stripSelectors).forEach(n => n.remove());
+    // A secret textarea keeps its value in textContent.
+    const secret = /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/i;
+    clone.querySelectorAll('[autocomplete]').forEach(n => {
+      if (secret.test(n.getAttribute('autocomplete') || '')) n.remove();
+    });
     if (includeLinks) {
       // Inline surviving anchors as markdown [text](absolute-url). stripSelectors
       // omits `a`, so nav/footer/aside menu links are already gone above.
@@ -105,10 +110,18 @@ export function extractReadableContent(
 /** Current selection text. Runs in the page. */
 export function extractSelection(): ExtractedSelection {
   const sel = window.getSelection();
+  // Selecting inside a field can put its value in the selection.
+  const active = document.activeElement;
+  const secret =
+    !!active &&
+    ((active.getAttribute('type') || '').toLowerCase() === 'password' ||
+      /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/i.test(
+        active.getAttribute('autocomplete') || '',
+      ));
   return {
     title: document.title,
     url: location.href,
-    selection: sel ? sel.toString().replace(/\s+/g, ' ').trim() : '',
+    selection: sel && !secret ? sel.toString().replace(/\s+/g, ' ').trim() : '',
   };
 }
 
@@ -130,7 +143,36 @@ export interface InteractiveSnapshot {
  * Attributes persist in the page so a later doInteract() can target by index
  * across executeScript round trips. Runs in the page — self-contained.
  */
-export function snapshotInteractive(maxElements: number, query: string, scope: string): InteractiveSnapshot {
+export function snapshotInteractive(
+  maxElements: number,
+  query: string,
+  scope: string,
+  labelOfIndex?: number,
+): InteractiveSnapshot {
+  // Passwords, one-time codes and card numbers: their value never leaves the page.
+  const isSecret = (el: Element): boolean =>
+    (el.getAttribute('type') || '').toLowerCase() === 'password' ||
+    /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/i.test(
+      el.getAttribute('autocomplete') || '',
+    );
+  const labelOf = (el: Element): string =>
+    (
+      el.getAttribute('aria-label') ||
+      el.getAttribute('placeholder') ||
+      (isSecret(el)
+        ? 'Password field'
+        : (el as HTMLInputElement).value || el.textContent || el.getAttribute('name')) ||
+      ''
+    )
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+  // Only the current label of one tagged element, to check it before acting. Leaves the tags alone.
+  if (labelOfIndex != null) {
+    const el = document.querySelector('[data-mcp-idx="' + labelOfIndex + '"]');
+    const elements = el ? [{ index: labelOfIndex, tag: el.tagName.toLowerCase(), type: '', label: labelOf(el) }] : [];
+    return { title: document.title, url: location.href, elements };
+  }
   // Clear stale indices from any previous snapshot before re-tagging.
   document.querySelectorAll('[data-mcp-idx]').forEach(el => el.removeAttribute('data-mcp-idx'));
   let root: Document | Element = document;
@@ -166,17 +208,7 @@ export function snapshotInteractive(maxElements: number, query: string, scope: s
   let i = 0;
   root.querySelectorAll(sel).forEach(el => {
     if (i >= maxElements || !isVisible(el)) return;
-    const label = (
-      el.getAttribute('aria-label') ||
-      el.getAttribute('placeholder') ||
-      (el as HTMLInputElement).value ||
-      el.textContent ||
-      el.getAttribute('name') ||
-      ''
-    )
-      .replace(/\s+/g, ' ')
-      .trim()
-      .slice(0, 80);
+    const label = labelOf(el);
     if (q && label.toLowerCase().indexOf(q) < 0) return;
     el.setAttribute('data-mcp-idx', String(i));
     rows.push({ index: i, tag: el.tagName.toLowerCase(), type: typeOf(el), label });
@@ -227,6 +259,20 @@ export function doInteract(
       title: document.title,
     };
   }
+  // Passwords, one-time codes and card numbers can be filled but never read back.
+  const isSecret = (n: Element): boolean =>
+    (n.getAttribute('type') || '').toLowerCase() === 'password' ||
+    /(^|\s)(current-password|new-password|one-time-code|cc-number|cc-csc|cc-exp(-month|-year)?)(\s|$)/i.test(
+      n.getAttribute('autocomplete') || '',
+    );
+  // textContent without secret textareas inside.
+  const textOf = (n: Element): string => {
+    const copy = n.cloneNode(true) as Element;
+    copy.querySelectorAll('[autocomplete]').forEach(c => {
+      if (isSecret(c)) c.remove();
+    });
+    return copy.textContent || '';
+  };
   const fire = (n: EventTarget, t: string) => n.dispatchEvent(new Event(t, { bubbles: true }));
   try {
     if (action === 'click') {
@@ -279,9 +325,10 @@ export function doInteract(
       let v = '';
       if (getKind === 'exists') v = String(!!el);
       else if (!el) return { ok: false, note: 'No element matched.', url: before, title: document.title };
-      else if (getKind === 'value') v = ('value' in (el as HTMLElement) ? (el as HTMLInputElement).value : el.textContent || '').trim();
+      else if (isSecret(el)) v = 'Password field';
+      else if (getKind === 'value') v = ('value' in (el as HTMLElement) ? (el as HTMLInputElement).value : textOf(el)).trim();
       else if (getKind === 'attr') v = el.getAttribute(attrName || '') || '';
-      else v = (el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 2000);
+      else v = textOf(el).replace(/\s+/g, ' ').trim().slice(0, 2000);
       return { ok: true, note: 'get:' + getKind, value: v, url: before, title: document.title };
     } else if (action === 'press' || action === 'press_enter') {
       const key = action === 'press_enter' ? 'Enter' : value || 'Enter';
@@ -319,7 +366,7 @@ export function doInteract(
     };
   }
   const label = el
-    ? (el.getAttribute('aria-label') || el.textContent || el.getAttribute('name') || '')
+    ? (el.getAttribute('aria-label') || (isSecret(el) ? 'Password field' : textOf(el) || el.getAttribute('name')) || '')
         .replace(/\s+/g, ' ')
         .trim()
         .slice(0, 60)

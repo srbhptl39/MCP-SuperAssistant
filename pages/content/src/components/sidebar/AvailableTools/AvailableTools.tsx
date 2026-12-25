@@ -7,6 +7,7 @@ import { Icon } from '../ui';
 import { cn } from '@src/lib/utils';
 import { createLogger } from '@extension/shared/lib/logger';
 import { META_TOOLS } from '@src/core/metaTools';
+import { browserToolLabel } from '@extension/storage';
 
 
 const logger = createLogger('AvailableTools');
@@ -73,6 +74,9 @@ const ToolItem: React.FC<ToolItemProps> = ({ tool, isEnabled, expanded, onToggle
             isEnabled ? 'text-slate-800 dark:text-slate-200' : 'text-slate-400 dark:text-slate-500',
           )}>
           {displayName}
+          {browserToolLabel(tool.name) && (
+            <span className="ml-1.5 text-[11px] font-mono text-slate-400 dark:text-slate-500">{tool.name}</span>
+          )}
         </span>
       </div>
 
@@ -176,6 +180,7 @@ const AvailableTools: React.FC<AvailableToolsProps> = ({ tools, onExecute, onRef
     const filtered = (effectiveTools || []).filter(
       tool =>
         tool.name.toLowerCase().includes(term) ||
+        browserToolLabel(tool.name)?.toLowerCase().includes(term) ||
         (tool.description && tool.description.toLowerCase().includes(term)),
     );
 
@@ -189,7 +194,7 @@ const AvailableTools: React.FC<AvailableToolsProps> = ({ tools, onExecute, onRef
         displayName = tool.name;
       } else if (tool.name.startsWith('browser_')) {
         groupName = 'Browser';
-        displayName = tool.name;
+        displayName = browserToolLabel(tool.name) ?? tool.name;
       } else if (dotIndex > 0) {
         groupName = tool.name.substring(0, dotIndex);
         displayName = tool.name.substring(dotIndex + 1);

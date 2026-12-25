@@ -1,11 +1,11 @@
 import type { ConnectionType } from '../../../types/stores';
-import SetupHelp from './SetupHelp';
 import type React from 'react';
 import { useState, useEffect, useCallback } from 'react';
 import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
 import { useConnectionStatus, useServerConfig, useAvailableTools } from '../../../hooks';
 import { logMessage } from '@src/utils/helpers';
 import { eventBus } from '@src/events/event-bus';
+import { useBrowserStore } from '@src/stores/browser.store';
 import { Icon, Button } from '../ui';
 import { cn } from '@src/lib/utils';
 import { Card, CardContent } from '@src/components/ui/card';
@@ -29,6 +29,7 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
 
   const { config: serverConfig, setConfig: setServerConfig } = useServerConfig();
   const { tools: availableTools } = useAvailableTools();
+  const computerToolCount = availableTools.filter(t => !t.name.startsWith('browser_')).length;
 
   // Local UI state
   const [showDetails, setShowDetails] = useState(false);
@@ -58,6 +59,10 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
   useEffect(() => {
     logger.debug(`Status update - connectionStatus: ${connectionStatus}, initialStatus: ${initialStatus}, final: ${status}, isConnected: ${isConnected}`);
   }, [connectionStatus, initialStatus, status, isConnected]);
+
+  // Someone who never connected a computer has nothing broken: no red.
+  const computerEverConnected = useBrowserStore(s => s.computerEverConnected);
+  const neverConnected = !computerEverConnected && !hasBackgroundError;
 
   // Destructure with fallbacks in case useBackgroundCommunication fails
   const forceReconnect = useCallback(async () => {
@@ -592,7 +597,9 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
   const statusDotColor =
     displayStatus === 'connected'
       ? 'bg-emerald-500'
-      : displayStatus === 'reconnecting'
+      : neverConnected
+        ? 'bg-slate-400'
+        : displayStatus === 'reconnecting'
         ? 'bg-amber-500'
         : displayStatus === 'disconnected' || displayStatus === 'error'
           ? 'bg-rose-500'
@@ -600,7 +607,9 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
   const statusLabel =
     displayStatus === 'connected'
       ? 'Connected'
-      : displayStatus === 'reconnecting'
+      : neverConnected
+        ? 'Not connected'
+        : displayStatus === 'reconnecting'
         ? 'Reconnecting…'
         : displayStatus === 'disconnected'
           ? 'Disconnected'
@@ -611,6 +620,15 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
   const iconButtonClass =
     'h-7 w-7 flex items-center justify-center rounded-md text-slate-500 hover:text-slate-700 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800 transition-colors duration-150 disabled:opacity-50';
 
+  const computerGuideLink = (
+    <button
+      type="button"
+      onClick={() => chrome.runtime.sendMessage({ type: 'open-options', hash: '#computer' }).catch(() => {})}
+      className="mt-2 text-xs text-indigo-600 hover:underline dark:text-indigo-400">
+      Computer setup guide
+    </button>
+  );
+
   return (
     <div className="border-b border-slate-200 dark:border-slate-800">
       <div className="px-3 py-2.5 flex items-center justify-between">
@@ -618,7 +636,7 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
           <span className={cn('w-2 h-2 rounded-full flex-shrink-0', statusDotColor, isReconnecting && 'animate-pulse')} />
           <span className="text-sm font-medium text-slate-800 dark:text-slate-200">{statusLabel}</span>
           {status === 'connected' && (
-            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">· {availableTools.length} tools</span>
+            <span className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">· {computerToolCount} tools</span>
           )}
         </div>
 
@@ -653,7 +671,14 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
       </div>
 
       {/* Single alert for disconnected/error states with detailed error message */}
-      {isDisconnectedOrError && (
+      {isDisconnectedOrError && neverConnected && (
+        <div className="mx-3 mb-2 px-3 py-2 rounded-md border border-slate-200 dark:border-slate-700 text-xs text-slate-600 dark:text-slate-300">
+          <p>Not connected. Connecting your computer is optional.</p>
+          {computerGuideLink}
+        </div>
+      )}
+
+      {isDisconnectedOrError && !neverConnected && (
         <div className="mx-3 mb-2 px-3 py-2 rounded-md bg-rose-50 dark:bg-rose-900/20 border border-rose-200 dark:border-rose-800/50">
           <p className="text-xs text-rose-700 dark:text-rose-300">{statusMessage}</p>
           {(backgroundConnectionError || lastErrorMessage) && (
@@ -661,11 +686,8 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
               {backgroundConnectionError || lastErrorMessage}
             </p>
           )}
+          {computerGuideLink}
         </div>
-      )}
-
-      {status === 'disconnected' && !hasBackgroundError && (
-        <SetupHelp connectionType={connectionType} serverUri={serverUri} />
       )}
 
       {/* Background communication issue indicator */}
@@ -728,31 +750,7 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
                       : "http://localhost:3006/mcp"}
                   className="w-full h-8 px-2 text-sm border border-slate-300 rounded-md bg-white dark:bg-slate-800 dark:border-slate-700 dark:text-slate-200 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-1 focus:ring-indigo-500 focus:border-indigo-500"
                 />
-                <details className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                  <summary className="text-xs font-medium text-slate-500 dark:text-slate-400 cursor-pointer">Setup help</summary>
-                  <div className="mt-2 mb-2">
-                    <strong>To start MCP SuperAssistant Proxy:</strong>
-                  </div>
-                  <div className="bg-slate-100 dark:bg-slate-800 p-2 rounded-md font-mono text-[11px] border border-slate-200 dark:border-slate-700 break-all">
-                    npx @srbhptl39/mcp-superassistant-proxy@latest --config ./config.json --outputTransport {connectionType === 'sse' ? 'sse' : connectionType === 'websocket' ? 'ws' : 'streamableHttp'}
-                  </div>
-                  <div className="mt-2 text-xs">
-                    <div className="mb-1">
-                      Available transports: <code>streamableHttp</code>, <code>sse</code>, <code>ws</code>
-                    </div>
-                    <div className="mt-3 p-2 bg-slate-50 dark:bg-slate-800/50 rounded-md border border-slate-200 dark:border-slate-700">
-                      <div className="font-medium text-slate-700 dark:text-slate-200 mb-1">Public Endpoints Supported:</div>
-                      <div className="text-slate-600 dark:text-slate-300 space-y-1">
-                        <div>• <strong>Zapier:</strong> Public MCP endpoints with CORS enabled</div>
-                        <div>• <strong>Composio:</strong> SSE and Streamable HTTP endpoints</div>
-                        <div>• <strong>Custom servers:</strong> Any MCP server with CORS headers</div>
-                      </div>
-                      <div className="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                        <strong>Note:</strong> WebSocket connections require local servers or proxy due to browser security restrictions.
-                      </div>
-                    </div>
-                  </div>
-                </details>
+                {computerGuideLink}
               </div>
               <div className="flex justify-end gap-2">
                 <Button
@@ -851,7 +849,7 @@ const ServerStatus: React.FC<ServerStatusProps> = ({ status: initialStatus }) =>
                 )}
               </div>
 
-              {status === 'disconnected' && (
+              {status === 'disconnected' && !neverConnected && (
                 <div className="mt-4 p-3 bg-amber-50 dark:bg-amber-900/20 rounded-lg border border-amber-200 dark:border-amber-800 text-amber-800 dark:text-amber-200">
                   <div className="flex items-start gap-2">
                     <Icon name="info" size="sm" className="text-amber-600 dark:text-amber-400 mt-0.5" />

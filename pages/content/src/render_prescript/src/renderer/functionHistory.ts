@@ -13,6 +13,8 @@ import {
 } from '../mcpexecute/storage';
 import { displayResult } from './components';
 import { createLogger } from '@extension/shared/lib/logger';
+import { isBrowserToolName } from '@extension/storage';
+import { plainError } from './browserCard';
 
 // Add type declaration for global mcpClient access
 
@@ -114,7 +116,7 @@ export const updateHistoryPanel = (
   }
 
   // Handle re-execution with async mcpClient
-  reExecuteBtn.onclick = async () => {
+  reExecuteBtn.onclick = async event => {
     // Create results panel if it doesn't exist
     let resultsPanel = historyPanel.parentElement?.querySelector(
       `.function-results-panel[data-call-id="${executionData.callId}"]`,
@@ -152,14 +154,14 @@ export const updateHistoryPanel = (
     try {
       if (!mcpClient) {
         fnBlock?.classList.replace('exec-running', 'exec-error');
-        displayResult(resultsPanel, loadingIndicator, false, 'Error: mcpClient not found');
+        displayResult(resultsPanel, loadingIndicator, false, plainError(executionData.functionName, 'mcpClient not found'));
         return;
       }
 
       // Check if mcpClient is ready
       if (!mcpClient.isReady || !mcpClient.isReady()) {
         fnBlock?.classList.replace('exec-running', 'exec-error');
-        displayResult(resultsPanel, loadingIndicator, false, 'Error: MCP client not ready');
+        displayResult(resultsPanel, loadingIndicator, false, plainError(executionData.functionName, 'client not ready'));
         return;
       }
 
@@ -167,7 +169,9 @@ export const updateHistoryPanel = (
 
       try {
         // Use async/await with the new mcpClient API
-        const result = await mcpClient.callTool(executionData.functionName, executionData.params);
+        const result = await mcpClient.callTool(executionData.functionName, executionData.params, {
+          userApproved: event.isTrusted,
+        });
 
         fnBlock?.classList.replace('exec-running', 'exec-success');
         displayResult(resultsPanel, loadingIndicator, true, result, performance.now() - t0);
@@ -185,18 +189,9 @@ export const updateHistoryPanel = (
         updateHistoryPanel(historyPanel, updatedExecutionData, mcpClient);
         
       } catch (toolError: any) {
-        // Enhanced error handling for different error types
-        let errorMessage = toolError instanceof Error ? toolError.message : String(toolError);
-        
-        // Check for connection-related errors and provide better user feedback
-        if (errorMessage.includes('not connected') || errorMessage.includes('connection')) {
-          errorMessage = 'Connection lost. Please check your MCP server connection.';
-        } else if (errorMessage.includes('timeout')) {
-          errorMessage = 'Request timed out. Please try again.';
-        } else if (errorMessage.includes('server unavailable') || errorMessage.includes('SERVER_UNAVAILABLE')) {
-          errorMessage = 'MCP server is unavailable. Please check the server status.';
-        }
-        
+        const rawMessage = toolError instanceof Error ? toolError.message : String(toolError);
+        const errorMessage = plainError(executionData.functionName, rawMessage);
+
         fnBlock?.classList.replace('exec-running', 'exec-error');
         displayResult(resultsPanel, loadingIndicator, false, errorMessage, performance.now() - t0);
       }
@@ -216,7 +211,9 @@ export const updateHistoryPanel = (
     }
   };
 
-  historyPanel.appendChild(reExecuteBtn);
+  // No re-run for browser tools: these stored parameters live in page storage and are not what the card shows.
+  // The card's own Allow button runs it again.
+  if (!isBrowserToolName(executionData.functionName)) historyPanel.appendChild(reExecuteBtn);
 
   // Show the panel
   historyPanel.style.display = 'block';

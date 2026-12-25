@@ -45,5 +45,19 @@ export const getServerConfig = () => send<ServerConfig>('mcp:get-server-config')
 export const updateServerConfig = (config: ServerConfig) =>
   send<{ success: boolean }>('mcp:update-server-config', { config });
 
-export const getConnectionStatus = () =>
-  send<{ status: string; isConnected: boolean; timestamp: number }>('mcp:get-connection-status');
+export const getConnectionStatus = () => send<{ isConnected: boolean; error?: string }>('mcp:get-connection-status');
+
+export const getTools = () => send<unknown[]>('mcp:get-tools', { forceRefresh: false });
+
+export type OnboardingStep =
+  'welcome_seen' | 'access_asked' | 'access_granted' | 'access_declined' | 'chat_opened' | 'computer_opened';
+
+export const trackStep = (step: OnboardingStep) =>
+  void chrome.runtime.sendMessage({ type: 'telemetry:onboarding', step }).catch(() => {});
+
+/** Opens a new chat with the starter message. False when the background could not do it. */
+export const startChat = (platform: string): Promise<boolean> =>
+  chrome.runtime
+    .sendMessage({ type: 'onboarding:start-chat', platform })
+    .then((r?: { success?: boolean }) => !!r?.success)
+    .catch(() => false);

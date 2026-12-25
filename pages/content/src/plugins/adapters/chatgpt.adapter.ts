@@ -15,6 +15,21 @@ import { inputChips } from '../../services/input-chips';
 
 const logger = createLogger('ChatGPTAdapter');
 
+/**
+ * Signed-out ChatGPT takes over its server-made page a moment after load. Anything added to the message
+ * box before that breaks the takeover, and every send then ends in "Bad Request".
+ */
+const siteReady = (): boolean => {
+  if (!document.getElementById('web-mobile-root')) return true;
+  const { octaneHomeBehaviorReady, octaneConversationScrollContinuity } = document.documentElement.dataset;
+  // ponytail: gives up waiting 10s after load, in case ChatGPT renames the flags
+  return !!octaneHomeBehaviorReady || octaneConversationScrollContinuity === 'ready' || performance.now() > 10_000;
+};
+
+const whenSiteReady = async (): Promise<void> => {
+  while (!siteReady()) await new Promise(r => setTimeout(r, 100));
+};
+
 export class ChatGPTAdapter extends BaseAdapterPlugin {
   readonly name = 'ChatGPTAdapter';
   readonly version = '2.0.0'; // Incremented for new architecture
@@ -189,6 +204,7 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
    * Enhanced with better selector handling and event integration
    */
   async insertText(text: string, options?: { targetElement?: HTMLElement; source?: 'instructions' | 'tool-result' | 'capture' | 'tab-content' | 'unknown'; label?: string }): Promise<boolean> {
+    await whenSiteReady();
     if (inputChips.tryCapture(this, text, options)) {
       this.emitExecutionCompleted('insertText', { text }, { success: true, method: 'chip-capture' });
       return true;
@@ -875,6 +891,7 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   }
 
   private async waitForPageReady(): Promise<void> {
+    await whenSiteReady();
     return new Promise((resolve, reject) => {
       let attempts = 0;
       const maxAttempts = 5; // Maximum 10 seconds (20 * 500ms)
@@ -1010,6 +1027,7 @@ export class ChatGPTAdapter extends BaseAdapterPlugin {
   }
 
   private findButtonInsertionPoint(): { container: Element; insertAfter: Element | null; insertBefore?: Element } | null {
+    if (!siteReady()) return null;
     this.context.logger.debug('Finding button insertion point for MCP popover next to plus button');
 
     // Try to find the plus button first

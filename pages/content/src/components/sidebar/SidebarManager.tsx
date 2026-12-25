@@ -3,6 +3,7 @@ import type { SiteType } from './base/BaseSidebarManager';
 import { BaseSidebarManager } from './base/BaseSidebarManager';
 import { logMessage } from '@src/utils/helpers';
 import Sidebar from './Sidebar';
+import { fitsBeside } from '@src/core/status';
 import type { UserPreferences } from '@src/types/stores';
 import { initialUserPreferences, useUIStore } from '@src/stores/ui.store';
 
@@ -433,6 +434,7 @@ export class SidebarManager extends BaseSidebarManager {
    * @param isCollapsed Whether the sidebar should be in collapsed state
    */
   private verifyAndRetryPushMode(width: number, isCollapsed: boolean): void {
+    if (!fitsBeside(window.innerWidth, width)) return; // overlaid on purpose
     // Check if push mode styles are actually applied
     const hasClass = document.documentElement.classList.contains('push-mode-enabled');
     const hasMargin = document.documentElement.style.marginRight !== '';

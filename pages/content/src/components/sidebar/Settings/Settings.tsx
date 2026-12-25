@@ -79,8 +79,26 @@ const Settings: React.FC = () => {
       <div className="space-y-2">
         <div className={sectionLabelClass}>Layout</div>
         <div className="flex items-center justify-between py-1">
-          <label className="text-sm text-slate-700 dark:text-slate-300">Push Content Mode</label>
-          <ToggleWithoutLabel label="Push Content Mode" checked={isPushMode} onChange={handlePushModeToggle} />
+          <label className="text-sm text-slate-700 dark:text-slate-300">Make room for the sidebar</label>
+          <ToggleWithoutLabel label="Make room for the sidebar" checked={isPushMode} onChange={handlePushModeToggle} />
+        </div>
+      </div>
+
+      {/* Instructions */}
+      <div className="space-y-2">
+        <div className={sectionLabelClass}>Instructions</div>
+        <div className="flex items-center justify-between py-1">
+          <div>
+            <label className="block text-sm text-slate-700 dark:text-slate-300">Insert in new chats</label>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Put the tool instructions into the empty message box when you start a new chat
+            </p>
+          </div>
+          <ToggleWithoutLabel
+            label="Insert in new chats"
+            checked={preferences.autoInsertInstructions ?? true}
+            onChange={checked => updatePreferences({ autoInsertInstructions: checked })}
+          />
         </div>
       </div>
 

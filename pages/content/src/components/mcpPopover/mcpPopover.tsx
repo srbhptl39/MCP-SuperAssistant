@@ -1281,20 +1281,20 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
     <span className={adapterButtonConfig.contentClassName}>
         <img 
           src={chrome.runtime.getURL('icon-34.png')} 
-          alt="MCP Logo" 
+          alt="SuperAssistant logo" 
           className={adapterButtonConfig.iconClassName || ''}
         style={{ width: '20px', height: '20px', borderRadius: '50%' }}
         />
-      <span className={adapterButtonConfig.textClassName || ''}>MCP</span>
+      <span className={adapterButtonConfig.textClassName || ''}>Tools</span>
     </span>
   ) : (
     <>
       <img 
         src={chrome.runtime.getURL('icon-34.png')} 
-        alt="MCP Logo" 
+        alt="SuperAssistant logo" 
         style={{ width: '20px', height: '20px', marginRight: '1px', verticalAlign: 'middle', borderRadius: '50%' }}
       />
-      MCP
+      Tools
     </>
   );
 
@@ -1307,8 +1307,8 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
       >
         <button
           className={buttonClassName}
-          aria-label={`MCP Settings - ${state.mcpEnabled ? 'Active' : 'Inactive'}`}
-          title={`MCP Settings - ${state.mcpEnabled ? 'Sidebar Visible' : 'Sidebar Hidden'}`}
+          aria-label={`SuperAssistant settings - ${state.mcpEnabled ? 'On' : 'Off'}`}
+          title={`SuperAssistant settings - ${state.mcpEnabled ? 'Sidebar shown' : 'Sidebar hidden'}`}
           type="button"
           ref={buttonRef}
           onClick={() => setIsPopoverOpen(!isPopoverOpen)}>
@@ -1384,7 +1384,7 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
           <button
             className="mcp-hover-button"
             onClick={() => setIsPopoverOpen(!isPopoverOpen)}
-            title="Configure MCP settings"
+            title="Settings"
             type="button"
           >
             <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" style={{ flexShrink: 0 }}>
@@ -1435,28 +1435,31 @@ export const MCPPopover: React.FC<MCPPopoverProps> = ({ toggleStateManager, adap
               background: theme.mainBackground,
               boxSizing: 'border-box',
             }}>
-            <ToggleItem id="mcp-toggle" label="MCP" checked={state.mcpEnabled} disabled={false} onChange={handleMCP} />
+            <ToggleItem id="mcp-toggle" label="On" checked={state.mcpEnabled} disabled={false} onChange={handleMCP} />
             <ToggleItem
               id="auto-insert-toggle"
-              label="Auto Insert"
+              label="Add results"
               checked={state.autoInsert}
               disabled={autoInsertDisabled}
               onChange={handleAutoInsert}
             />
             <ToggleItem
               id="auto-submit-toggle"
-              label="Auto Submit"
+              label="Send results"
               checked={state.autoSubmit}
               disabled={autoSubmitDisabled}
               onChange={handleAutoSubmit}
             />
             <ToggleItem
               id="auto-execute-toggle"
-              label="Auto Execute"
+              label="Run without asking"
               checked={state.autoExecute}
               disabled={autoExecuteDisabled}
               onChange={handleAutoExecute}
             />
+            <div style={{ fontSize: 11, lineHeight: 1.4, color: theme.secondaryText }}>
+              Clicking and typing still ask.
+            </div>
             <button
               className="mcp-instruction-btn"
               data-mcp-tabs-trigger="true"

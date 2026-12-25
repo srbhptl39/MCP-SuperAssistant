@@ -6,6 +6,7 @@ import {
   addExecuteButton,
   extractFunctionParameters,
 } from './components';
+import { cardSettings, decorateBrowserCard, shouldAutoRun } from './browserCard';
 import { applyThemeClass } from '../utils/themeDetector';
 import { getPreviousExecution, getPreviousExecutionLegacy, generateContentSignature } from '../mcpexecute/storage';
 import {
@@ -26,6 +27,7 @@ const logger = createLogger('FunctionBlockRenderer');
 const USER_MESSAGE_SELECTOR = [
   '[data-message-author-role="user"]', // ChatGPT (legacy) and others
   '[data-content-search-unit-key$=":user"]', // ChatGPT (Nov 2026)
+  '[data-message-role="user"]', // ChatGPT signed out (Dec 2026)
   '[data-testid="user-message"]', // Claude, OpenRouter
   '[data-message-bubble="right"]', // Perplexity
   'user-query', // Gemini
@@ -35,6 +37,16 @@ const USER_MESSAGE_SELECTOR = [
   'div._9663006', // DeepSeek (hashed class; no stable attribute exists)
 ].join(', ');
 const isInUserMessage = (el: Element): boolean => !!el.closest(USER_MESSAGE_SELECTOR);
+
+// `autoDiscovery` is exposed on __mcpAutomationState by automation.service.ts.
+const mayAutoRun = (name: string, block: Element): boolean =>
+  shouldAutoRun({
+    name,
+    autoExecute: getAutomationState().autoExecute,
+    autoDiscovery: (window as any).__mcpAutomationState?.autoDiscovery === true,
+    ...cardSettings,
+    inUserMessage: isInUserMessage(block),
+  });
 
 // Grok on X renders each code line as <span class="block"> with no newline characters, so textContent
 // glues the JSONL lines together and line-based name/call-id parsing fails. Rebuild the line breaks.
@@ -690,7 +702,8 @@ export const executionTracker: ExecutionTracker = {
 // Auto expand/collapse utilities
 const AutoExpandUtils = {
   expandBlock: (blockDiv: HTMLDivElement, animate: boolean = true): void => {
-    if (blockDiv.classList.contains('expanded')) return;
+    // Browser cards say what they do in plain words; the raw call stays folded.
+    if (blockDiv.classList.contains('expanded') || blockDiv.classList.contains('browser-tool')) return;
     
     const expandButton = blockDiv.querySelector('.expand-button') as HTMLButtonElement;
     const expandableContent = blockDiv.querySelector('.expandable-content') as HTMLDivElement;
@@ -1176,6 +1189,8 @@ const AutoExecutionUtils = {
                 try {
                   telemetry('auto_execute');
                   blockToSettle.querySelector<HTMLButtonElement>('.execute-button')?.click();
+                  // A card that is waiting for a real click did not start: don't hold up the queue.
+                  if (!blockToSettle.matches('.exec-running, .exec-success, .exec-error')) return;
                   await waitForSettled(blockToSettle);
                 } catch (e) {
                   logger.error('Auto-execute chain error:', e);
@@ -1357,6 +1372,7 @@ const renderCard = (
   if (expandButton && expandableContent) {
     BlockElementUtils.setupExpandCollapse(blockDiv, expandButton, expandableContent);
   }
+  decorateBrowserCard(blockDiv, functionName);
 
   if (description && functionNameElement) {
     const leftSection = functionNameElement.querySelector('.function-name-left') as HTMLDivElement;
@@ -1449,12 +1465,8 @@ const renderCard = (
       // Pass the SEGMENT string so the button parses its own name/callId/params.
       addExecuteButton(buttonContainer!, rawContent);
 
-      const automationState = getAutomationState();
-      const autoExecuteEnabled = automationState.autoExecute;
-      const isMeta = functionName === 'get_tool_schema' || functionName === 'tool_lookup';
-      const autoDiscovery = (window as any).__mcpAutomationState?.autoDiscovery === true;
       if (contentSignature && !executionTracker.isFunctionExecuted(callId, contentSignature, functionName)) {
-        if (isInUserMessage(block) || (autoExecuteEnabled !== true && !(isMeta && autoDiscovery))) {
+        if (!mayAutoRun(functionName, block)) {
           return;
         }
         if (executionTracker.isBlockExecuted(cardId) === true) {
@@ -1484,6 +1496,9 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   // With the default ['pre', 'code'] targets a <code> inside a <pre> is a second target for the same
   // call; rendering both stacks duplicate cards (and the outer pre then re-parses the inner card's text).
   if (block.parentElement?.closest(CONFIG.targetSelectors.join(', '))) return false;
+  // The content script runs on all of github.com (Copilot is reached by in-page navigation), but cards belong
+  // only in Copilot chats, not in READMEs or issues that quote tool-call examples.
+  if (location.hostname === 'github.com' && !location.pathname.startsWith('/copilot')) return false;
 
   injectStreamingStyles();
 
@@ -1723,6 +1738,7 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
   if (expandButton && expandableContent) {
     BlockElementUtils.setupExpandCollapse(blockDiv, expandButton, expandableContent);
   }
+  decorateBrowserCard(blockDiv, functionName);
 
   // Add description section if present (JSON format)
   // Insert it inside the function-name-left section, below the function name
@@ -1847,15 +1863,8 @@ export const renderFunctionCall = (block: HTMLPreElement, isProcessingRef: { cur
       addExecuteButton(buttonContainer!, rawContent);
 
       // Setup auto-execution
-      const automationState = getAutomationState();
-      const autoExecuteEnabled = automationState.autoExecute;
-      // Discovery meta-tools auto-run even when auto-execute is off, provided auto-discovery
-      // is enabled. `autoDiscovery` is exposed on __mcpAutomationState by automation.service.ts;
-      // read it defensively so this compiles regardless of merge order. Meta names are a fixed contract.
-      const isMeta = functionName === 'get_tool_schema' || functionName === 'tool_lookup';
-      const autoDiscovery = (window as any).__mcpAutomationState?.autoDiscovery === true;
       if (contentSignature && !executionTracker.isFunctionExecuted(callId, contentSignature, functionName)) {
-        if (isInUserMessage(block) || (autoExecuteEnabled !== true && !(isMeta && autoDiscovery))) {
+        if (!mayAutoRun(functionName, block)) {
           logger.debug(`Auto-execution disabled by user settings for block ${blockId} (${functionName})`);
           return true;
         }

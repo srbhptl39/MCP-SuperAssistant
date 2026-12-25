@@ -251,6 +251,9 @@ const renderSystemMessageBox = (block: HTMLElement, content: string): void => {
       const text = document.createElement('div');
       text.className = 'system-message-user-text';
       text.textContent = userText;
+      // The site styles its own paragraph element, which is about to be replaced.
+      const own = getComputedStyle(block.querySelector('p') ?? block);
+      for (const k of ['fontFamily', 'fontSize', 'fontWeight', 'lineHeight', 'color'] as const) text.style[k] = own[k];
       wrapper.append(text, systemContainer);
       replaceBlockContent(block, wrapper);
     } else {
@@ -381,7 +384,9 @@ export const renderFunctionResult = (block: HTMLElement, isProcessingRef: { curr
     // Check if it contains MCP SuperAssistant system message tags
     if (content.includes('<SYSTEM>') || content.includes('</SYSTEM>') || content.includes('<system>') || content.includes('</system>')) {
       // Extract content between SYSTEM tags
-      const systemMatch = content;
+      // Gemini: one element per visible line, plus a hidden screen-reader copy of the whole message in front.
+      const lines = [...block.querySelectorAll('.query-text-line')];
+      const systemMatch = lines.length ? lines.map(l => (l.textContent ?? '').trim()).join('\n') : content;
       if (systemMatch) {
         const systemContent = systemMatch.trim();
         renderSystemMessageBox(block, systemContent);

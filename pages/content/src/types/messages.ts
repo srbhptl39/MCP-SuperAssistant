@@ -99,6 +99,8 @@ export interface HeartbeatResponse {
 export interface ConnectionStatusChangedBroadcast {
   status: ConnectionStatus;
   error?: string;
+  /** Shown while connected, e.g. an out-of-date proxy. */
+  notice?: string;
   isConnected: boolean;
   timestamp: number;
 }

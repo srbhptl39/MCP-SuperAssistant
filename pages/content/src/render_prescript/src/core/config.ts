@@ -139,7 +139,7 @@ export const WEBSITE_CONFIGS: Array<{
         // data-content-search-unit-key="…:user|:assistant" instead of data-message-author-role.
         targetSelectors: ['pre', 'div[data-code-block="true"]'],
         streamingContainerSelectors: ['pre', 'div[data-code-block="true"]'],
-        function_result_selector: ['div[data-message-author-role="user"]', '[data-content-search-unit-key$=":user"]'],
+        function_result_selector: ['div[data-message-author-role="user"]', '[data-content-search-unit-key$=":user"]', '[data-message-role="user"]'],
       },
     },
     {
@@ -149,7 +149,7 @@ export const WEBSITE_CONFIGS: Array<{
         // data-content-search-unit-key="…:user|:assistant" instead of data-message-author-role.
         targetSelectors: ['pre', 'div[data-code-block="true"]'],
         streamingContainerSelectors: ['pre', 'div[data-code-block="true"]'],
-        function_result_selector: ['div[data-message-author-role="user"]', '[data-content-search-unit-key$=":user"]'],
+        function_result_selector: ['div[data-message-author-role="user"]', '[data-content-search-unit-key$=":user"]', '[data-message-role="user"]'],
       },
     },
     {

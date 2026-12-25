@@ -461,6 +461,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     receiveCapture(message.payload);
     sendResponse({ success: true });
   }
+  // Show and expand the sidebar (welcome page, toolbar)
+  else if (message.type === 'sidebar:show') {
+    const ui = useUIStore.getState();
+    ui.setMCPEnabled(true, 'sidebar-show');
+    void window.activeSidebarManager?.show();
+    if (ui.sidebar.isMinimized) ui.toggleMinimize('sidebar-show');
+    sendResponse({ success: true });
+  }
   // Remote Config message handling
   else if (message.type && message.type.startsWith('remote-config:')) {
     handleRemoteConfigMessage(message, sendResponse);

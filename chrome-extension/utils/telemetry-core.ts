@@ -83,6 +83,22 @@ export function failReason(message: string | undefined, toolReportedError = fals
   return 'other';
 }
 
+/** What kind of error a tool returned, from its text. Only the code is sent, never the text. */
+export const TOOL_ERROR_KINDS = ['path', 'permission', 'invalid_args', 'missing', 'network', 'timeout', 'crash', 'other'] as const;
+export type ToolErrorKind = (typeof TOOL_ERROR_KINDS)[number];
+
+export function toolErrorKind(text: string): ToolErrorKind {
+  const m = text.toLowerCase();
+  if (/enoent|no such file|enotdir|eisdir|is a directory|not a directory/.test(m)) return 'path';
+  if (/eacces|eperm|permission denied|not allowed|access denied|forbidden|outside (the )?allowed|unauthori[sz]ed/.test(m)) return 'permission';
+  if (/-32602|invalid (argument|param|input)|validation|required (parameter|property|argument)|is missing|expected .* received/.test(m)) return 'invalid_args';
+  if (/timed? ?out|etimedout/.test(m)) return 'timeout';
+  if (/econnrefused|enotfound|fetch failed|network|socket hang up|econnreset/.test(m)) return 'network';
+  if (/traceback|typeerror|referenceerror|exception|exited with code|panic|segmentation/.test(m)) return 'crash';
+  if (/not found|does not exist|404/.test(m)) return 'missing';
+  return 'other';
+}
+
 /** Why the link to the proxy dropped while it was connected. */
 export type DropCause = 'health_timeout' | 'health_unreachable' | 'socket_closed' | 'call_lost' | 'other';
 /** Why a connect attempt failed, as a fixed code. Never the message itself. */
@@ -274,6 +290,9 @@ export function card(s: State, day: string, siteId: string): Ev[] {
   return out;
 }
 
+/** The sidebar was on screen. It is open by default, so this is not an engagement: no counters, no active_day. */
+export const sidebarSeen = (s: State, day: string, siteId: string): Ev[] => oncePerDay(s, day, 'sidebar_day', { site: siteId });
+
 /** An event sent at most once per UTC day. */
 export function oncePerDay(s: State, day: string, event: string, props: Props): Ev[] {
   if (s.once?.[event] === day) return [];
@@ -281,11 +300,28 @@ export function oncePerDay(s: State, day: string, event: string, props: Props): 
   return [{ event, props }];
 }
 
-export function milestone(s: State, name: string, props: Props): Ev[] {
+export function milestone(s: State, name: string, props: Props, event = name): Ev[] {
   if (s.milestones[name]) return [];
   s.milestones[name] = true;
-  return [{ event: name, props }];
+  return [{ event, props }];
 }
+
+export const ONBOARDING_STEPS = [
+  'welcome_seen',
+  'access_asked',
+  'access_granted',
+  'access_declined',
+  'chat_opened',
+  'first_allow',
+  'first_result',
+  'computer_opened',
+] as const;
+export type OnboardingStep = (typeof ONBOARDING_STEPS)[number];
+export const isOnboardingStep = (v: unknown): v is OnboardingStep => (ONBOARDING_STEPS as readonly unknown[]).includes(v);
+
+/** onboarding_step is sent once per install for each step. */
+export const onboarding = (s: State, step: OnboardingStep, props: Props): Ev[] =>
+  milestone(s, `onboarding_${step}`, { step, ...props }, 'onboarding_step');
 
 export function error(s: State, day: string, code: ErrorCode, siteId: string, reason?: FailReason, extra: Props = {}): Ev[] {
   if (s.errDay !== day) Object.assign(s, { errDay: day, errors: 0 });

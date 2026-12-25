@@ -1632,6 +1632,34 @@ const baseStyles = `
   .function-block .system-message-content,
   .function-block .function-result-content { max-height: 320px; font-size: 12px !important; }
   .system-message-user-text { white-space: pre-wrap; word-break: break-word; }
+
+  /* Browser tool cards: plain words first, raw name and parameters under Details */
+  .function-block.browser-tool .function-name-text,
+  .function-block.browser-tool .function-description { display: none !important; }
+  .function-block.browser-tool .function-name-text::before { content: none; }
+  .function-block .browser-title { font-size: 14px; font-weight: 600; min-width: 0; overflow-wrap: anywhere; }
+  .function-block.browser-tool .function-name-row:not(:has(.spinner)) { display: none !important; }
+  .function-block.browser-tool .expand-button { gap: 2px; padding: 0 6px; font-size: 12px; font-family: inherit; }
+  .function-block .browser-summary { padding: 0 12px; font-size: 13px; overflow-wrap: anywhere; }
+  .function-block .browser-summary:not(:empty) { padding-bottom: 8px; }
+  .function-block > .function-buttons { margin: 0 !important; padding: 0 12px 10px; gap: 6px; flex-wrap: wrap; contain: none; }
+  .function-block .browser-raw-name { font-family: var(--font-mono); font-size: 12px; opacity: 0.6; margin-bottom: 6px; }
+  .function-block .always-allow-button,
+  .function-block .allow-access-button {
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--mcp-line);
+    background: transparent;
+    color: inherit;
+    font: 500 12.5px/1 var(--font-system);
+    cursor: pointer;
+  }
+  .function-block .always-allow-button:hover,
+  .function-block .allow-access-button:hover { background: var(--mcp-fill-strong); }
+  .function-block .allow-access-button { margin: 0 12px 10px; }
+  .function-block button:focus-visible { outline: 2px solid var(--light-primary) !important; outline-offset: 2px; }
+  .function-block.theme-dark button:focus-visible { outline-color: var(--dark-primary) !important; }
 `;
 
 export const styles = baseStyles + (HOST_OVERRIDES[location.hostname] ?? '');

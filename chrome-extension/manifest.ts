@@ -29,7 +29,7 @@ const manifest = {
     },
   },
   version: packageJson.version,
-  description: 'MCP SuperAssistant',
+  description: 'Let ChatGPT, Gemini, Claude and other AI chats read your tabs, fill in forms, and use your apps and files. Nothing to code.',
   host_permissions: [
     '*://*.perplexity.ai/*',
     '*://*.chat.openai.com/*',
@@ -40,12 +40,9 @@ const manifest = {
     '*://*.gemini.google.com/*',
     '*://*.aistudio.google.com/*',
     '*://*.openrouter.ai/*',
-    '*://*.google-analytics.com/*',
     '*://*.chat.deepseek.com/*',
     '*://*.t3.chat/*',
     '*://*.chat.mistral.ai/*',
-    '*://*.github.com/*',
-    '*://*.copilot.github.com/*',
     '*://*.kimi.com/*',
     '*://*.kimi.ai/*',
     '*://*.chat.z.ai/*',
@@ -54,7 +51,7 @@ const manifest = {
 
   ],
 
-  permissions: ['storage', 'clipboardWrite', 'tabs', 'scripting', 'activeTab', 'alarms'],
+  permissions: ['storage', 'scripting', 'activeTab', 'alarms'],
   optional_host_permissions: ['<all_urls>'],
   options_page: 'options/index.html',
   commands: {
@@ -70,10 +67,11 @@ const manifest = {
     service_worker: 'background.js',
     type: 'module',
   },
-  // action: {
-  //   default_popup: 'popup/index.html',
-  //   default_icon: 'icon-34.png',
-  // },
+  // No popup: a click is handled in the background (send this page to your AI).
+  action: {
+    default_icon: 'icon-34.png',
+    default_title: 'Send this page to your AI',
+  },
   // chrome_url_overrides: {
   //   newtab: 'new-tab/index.html',
   // },
@@ -153,12 +151,7 @@ const manifest = {
       js: ['content/index.iife.js'],
       run_at: 'document_idle',
     },
-    // Specific content script for GitHub Copilot tool call parsing
-    {
-      matches: ['*://*.github.com/*', '*://*.copilot.github.com/*'],
-      js: ['content/index.iife.js'],
-      run_at: 'document_idle',
-    },
+    // GitHub Copilot is not listed: the background registers it once github.com access is granted.
     // Specific content script for Kimi
     {
       matches: ['*://*.kimi.com/*', '*://*.kimi.ai/*'],
@@ -188,12 +181,18 @@ const manifest = {
   web_accessible_resources: [
     {
       resources: ['*.js', '*.css', 'content/*.css', '*.svg', 'icon-128.png', 'icon-34.png', 'icon-16.png'],
-      matches: ['*://*/*'],
+      matches: [] as string[], // filled in below: only the sites we run on
     },
   ],
   // side_panel: {
   //   default_path: 'side-panel/index.html',
   // },
 } satisfies chrome.runtime.ManifestV3;
+
+// Only the supported sites may load our files. These matches must end in "/*".
+manifest.web_accessible_resources[0].matches = [
+  ...new Set<string>(manifest.content_scripts.flatMap(c => c.matches).filter(m => m.endsWith('/*'))),
+  '*://*.github.com/*', // registered at runtime
+];
 
 export default manifest;

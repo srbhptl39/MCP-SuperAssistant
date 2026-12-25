@@ -1,4 +1,5 @@
 import React from 'react';
+import { fitsBeside } from '@src/core/status';
 import { createRoot } from 'react-dom/client';
 import { logMessage } from '@src/utils/helpers';
 import {
@@ -101,6 +102,8 @@ export abstract class BaseSidebarManager {
    * @param isCollapsed Optional flag indicating if the sidebar is collapsed
    */
   public setPushContentMode(enabled: boolean, sidebarWidth?: number, isCollapsed?: boolean): void {
+    // On a narrow window the chat would become a strip: overlay it instead.
+    enabled = enabled && fitsBeside(window.innerWidth, isCollapsed ? 56 : sidebarWidth || 320);
     this._isPushContentMode = enabled;
 
     if (enabled) {
@@ -268,6 +271,16 @@ export abstract class BaseSidebarManager {
           box-sizing: border-box !important;
         }
         
+        /* Signed-out ChatGPT sizes its chat and pins its message box to the window, not the page */
+        html.push-mode-enabled #web-mobile-root main {
+          box-sizing: border-box !important;
+          padding-right: calc(var(--sidebar-width-mcp, 320px) + 28px) !important; /* scrollbar and gutter */
+        }
+        html.push-mode-enabled #web-mobile-root footer {
+          right: var(--sidebar-width-mcp, 320px) !important;
+          width: auto !important;
+        }
+
         /* Ensure fixed elements don't overlap with sidebar */
         html.push-mode-enabled .sidebar {
           right: 0;

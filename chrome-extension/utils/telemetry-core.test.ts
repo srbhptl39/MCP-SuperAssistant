@@ -188,3 +188,37 @@ test('connEvent is capped per event per day', () => {
   assert.equal(sent.length, t.MAX_CONN_EVENTS_PER_DAY);
   assert.equal(t.connEvent(s, '2026-11-21', 'mcp_drop', {}).filter(e => e.event === 'mcp_drop').length, 1);
 });
+
+test('toolErrorKind returns only known kinds', () => {
+  const k = t.toolErrorKind;
+  assert.equal(k('Error: ENOENT: no such file or directory, open /x/y'), 'path');
+  assert.equal(k('EACCES: permission denied'), 'permission');
+  assert.equal(k('Path not allowed: outside allowed directories'), 'permission');
+  assert.equal(k('MCP error -32602: Invalid arguments for tool'), 'invalid_args');
+  assert.equal(k('Required parameter "path" is missing'), 'invalid_args');
+  assert.equal(k('Resource not found'), 'missing');
+  assert.equal(k('fetch failed: ECONNREFUSED 127.0.0.1'), 'network');
+  assert.equal(k('Traceback (most recent call last):'), 'crash');
+  assert.equal(k("TypeError: Cannot read properties of undefined"), 'crash');
+  assert.equal(k('Request timed out after 60s'), 'timeout');
+  assert.equal(k('something odd /Users/secret/name'), 'other');
+  assert.equal(k(''), 'other');
+  for (const s of ['x', 'ENOENT', 'denied', '/a/b c']) assert.ok(t.TOOL_ERROR_KINDS.includes(k(s)));
+});
+
+test('onboarding: fixed steps, one onboarding_step each per install', () => {
+  assert.ok(t.isOnboardingStep('first_result') && !t.isOnboardingStep('https://x.test'));
+  const s = t.emptyState();
+  const [e] = t.onboarding(s, 'welcome_seen', { days_since_install: 0 });
+  assert.deepEqual(e, { event: 'onboarding_step', props: { step: 'welcome_seen', days_since_install: 0 } });
+  assert.equal(t.onboarding(s, 'welcome_seen', {}).length, 0);
+  assert.equal(t.onboarding(s, 'chat_opened', {}).length, 1);
+});
+
+test('sidebar_day: once a day, not an engagement', () => {
+  const s = t.emptyState();
+  assert.deepEqual(t.sidebarSeen(s, D1, 'gemini'), [{ event: 'sidebar_day', props: { site: 'gemini' } }]);
+  assert.equal(t.sidebarSeen(s, D1, 'claude').length, 0);
+  assert.equal(t.sidebarSeen(s, D2, 'claude').length, 1);
+  assert.deepEqual([s.counts, s.features, s.sites, s.activeDay], [{}, [], [], undefined]);
+});

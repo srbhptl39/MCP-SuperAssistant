@@ -4,8 +4,9 @@
  * background service worker. All permission enforcement lives here — never trust
  * the prompt.
  */
-import { browserBridgeStorage, isDeniedHostname, normalizeHostname } from '@extension/storage';
+import { ACT_TOOL_NAMES, browserBridgeStorage, isDeniedHostname, normalizeHostname } from '@extension/storage';
 import { createLogger } from '@extension/shared/lib/logger';
+import { canAccess, getAccess, originPattern } from '../../../utils/site-access';
 import { extractReadableContent, extractSelection, snapshotInteractive, doInteract, waitInPage } from './extractor';
 
 const logger = createLogger('BrowserTools');
@@ -14,7 +15,12 @@ const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 const DEFAULT_MAX_CHARS = 20000;
 const NEED_PERMISSION_MSG =
-  'Browser tools need browser access to read tabs. Ask the user to click "Allow access" under Browser access in the extension settings, then try again.';
+  'Browser tools need browser access to read tabs. Ask the user to click "Allow access" under "Browser help" in the extension settings, then try again.';
+const NO_TAB_ACCESS_MSG =
+  'That tab cannot be used: it is a browser page, or the user has not allowed access to its site. To allow it, ask them to click "Allow access" under "Browser help" in the extension settings.';
+/** Added after opening a page we are not allowed to see. */
+const siteNotAllowed = (host: string) =>
+  `You cannot read or use this page yet: the user has not allowed access to ${host}. Ask them to right-click the extension icon and allow it under "This can read and change site data", or to click "Allow access" under "Browser help" in the extension settings.`;
 
 // Hostnames that block content-script injection or should never be touched.
 const EXCLUDED_HOSTS = ['chromewebstore.google.com', 'chrome.google.com', 'addons.mozilla.org'];
@@ -218,21 +224,32 @@ const ACT_TOOLS: BrowserTool[] = [
   ),
 ];
 
-const ACT_TOOL_NAMES = new Set(ACT_TOOLS.map(t => t.name));
-
 /** Tools to advertise given the current settings (read gated on browserToolsEnabled, act on browserControlEnabled). */
 export async function getBrowserTools(): Promise<BrowserTool[]> {
   const settings = await browserBridgeStorage.get();
-  if (!settings.browserToolsEnabled) return [];
+  if (!settings.browserToolsEnabled || !(await getAccess()).some) return [];
   return settings.browserControlEnabled ? [...READ_TOOLS, ...ACT_TOOLS] : [...READ_TOOLS];
 }
 
 /** MCP-style text result — matches what real tools return so the renderer + auto-insert work unchanged. */
 const textResult = (text: string) => ({ content: [{ type: 'text', text }] });
 
+/** `site` beside the content lets the card offer "Only this site". No port: match patterns have none. */
+const siteResult = (text: string, u: URL) => ({ ...textResult(text), site: `${u.protocol}//${u.hostname}` });
+
+/** Adds `site` to a "not allowed" result when the tab's url is visible to us. */
+async function withSite(result: ReturnType<typeof textResult>, tabId: unknown) {
+  if (result.content[0].text !== NO_TAB_ACCESS_MSG) return result;
+  const url = (await chrome.tabs.get(Number(tabId)).catch(() => undefined))?.url;
+  return originPattern(url) ? siteResult(NO_TAB_ACCESS_MSG, new URL(url!)) : result;
+}
+
+// Same normalisation for the label the card showed and the one on the page now.
+const normLabel = (s: string) => s.replace(/\s+/g, ' ').trim().slice(0, 80).trim();
+
 /** Returns a human-readable reason the tab can't be accessed, or null if it's fine. */
 const tabExclusionReason = (tab: chrome.tabs.Tab, denylist: string[]): string | null => {
-  if (!tab.url) return 'That tab has no accessible URL.';
+  if (!tab.url) return NO_TAB_ACCESS_MSG;
   let host: string;
   try {
     const u = new URL(tab.url);
@@ -255,7 +272,9 @@ const parseTabId = (value: unknown): number | null => {
   return Number.isFinite(n) ? n : null;
 };
 
-const hasAllUrls = () => chrome.permissions.contains({ origins: ['<all_urls>'] });
+/** Why a tool cannot use this tab: excluded, or its own site is not allowed. Null if it is fine. */
+const tabBlockReason = async (tab: chrome.tabs.Tab, denylist: string[]): Promise<string | null> =>
+  tabExclusionReason(tab, denylist) ?? ((await canAccess(tab.url)) ? null : NO_TAB_ACCESS_MSG);
 
 /** Wait until a tab finishes loading (or timeout). */
 async function waitForComplete(tabId: number, timeoutMs = 10000): Promise<chrome.tabs.Tab> {
@@ -313,45 +332,52 @@ export async function executeBrowserTool(
   toolName: string,
   args: Record<string, unknown>,
   sender: chrome.runtime.MessageSender,
+  /** browser_interact_tab: the labels the card showed, by 0-based step position. */
+  expectedLabels?: Record<string, string>,
 ) {
   try {
     const settings = await browserBridgeStorage.get();
     if (!settings.browserToolsEnabled) {
-      return textResult('Browser tools are off. Ask the user to turn on "AI can read your tabs" in the extension settings.');
+      return textResult('Browser tools are off. Ask the user to turn on "Your AI can read tabs" under "Browser help" in the extension settings.');
     }
     if (ACT_TOOL_NAMES.has(toolName) && !settings.browserControlEnabled) {
       return textResult(
-        'Tab control is off. Ask the user to turn on "AI can control tabs" in the extension settings to let the AI open, navigate, focus, or close tabs.',
+        'Tab control is off. Ask the user to turn on "Your AI can click, type, open and close tabs" under "Browser help" in the extension settings.',
       );
     }
+
+    if (!(await getAccess()).some) return textResult(NEED_PERMISSION_MSG);
 
     const denylist = settings.domainDenylist;
     const callerTabId = sender.tab?.id;
 
-    switch (toolName) {
-      case 'browser_list_tabs':
-        return await listTabs(denylist);
-      case 'browser_read_tab':
-        return await readTab(args);
-      case 'browser_snapshot_tab':
-        return await snapshotTab(args, denylist);
-      case 'browser_get_selection':
-        return await getSelection(args, denylist);
-      case 'browser_wait':
-        return await waitTab(args, denylist);
-      case 'browser_interact_tab':
-        return await interactTab(args, denylist, callerTabId);
-      case 'browser_open_tab':
-        return await openTab(args, denylist);
-      case 'browser_navigate':
-        return await navigate(args, denylist, callerTabId);
-      case 'browser_focus_tab':
-        return await focusTab(args, denylist);
-      case 'browser_close_tab':
-        return await closeTab(args, denylist, callerTabId);
-      default:
-        return textResult(`Unknown browser tool: ${toolName}`);
-    }
+    const run = async () => {
+      switch (toolName) {
+        case 'browser_list_tabs':
+          return await listTabs(denylist);
+        case 'browser_read_tab':
+          return await readTab(args);
+        case 'browser_snapshot_tab':
+          return await snapshotTab(args, denylist);
+        case 'browser_get_selection':
+          return await getSelection(args, denylist);
+        case 'browser_wait':
+          return await waitTab(args, denylist);
+        case 'browser_interact_tab':
+          return await interactTab(args, denylist, callerTabId, expectedLabels);
+        case 'browser_open_tab':
+          return await openTab(args, denylist);
+        case 'browser_navigate':
+          return await navigate(args, denylist, callerTabId);
+        case 'browser_focus_tab':
+          return await focusTab(args, denylist);
+        case 'browser_close_tab':
+          return await closeTab(args, denylist, callerTabId);
+        default:
+          return textResult(`Unknown browser tool: ${toolName}`);
+      }
+    };
+    return await withSite(await run(), args.tabId);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     logger.error(`[BrowserTools] ${toolName} failed:`, error);
@@ -373,8 +399,9 @@ export interface TabInfo {
 /** List shareable tabs (excludes browser/extension pages and denylisted sites). */
 export async function listTabsRaw(denylist: string[]): Promise<TabInfo[]> {
   const tabs = await chrome.tabs.query({ windowType: 'normal' });
+  const blocked = await Promise.all(tabs.map(t => tabBlockReason(t, denylist)));
   return tabs
-    .filter(t => !tabExclusionReason(t, denylist))
+    .filter((_, i) => !blocked[i])
     .map(t => ({
       tabId: t.id as number,
       title: t.title || '',
@@ -396,12 +423,12 @@ export async function readTabRaw(
   opts?: { mode?: 'article' | 'full_text'; maxChars?: number; includeLinks?: boolean },
 ): Promise<ReadTabResult> {
   if (!Number.isFinite(tabId)) return { ok: false, error: 'A numeric tabId is required.' };
-  if (!(await hasAllUrls())) return { ok: false, error: NEED_PERMISSION_MSG, needsPermission: true };
+  if (!(await getAccess()).some) return { ok: false, error: NEED_PERMISSION_MSG, needsPermission: true };
 
   const settings = await browserBridgeStorage.get();
   let tab = await chrome.tabs.get(tabId);
-  const reason = tabExclusionReason(tab, settings.domainDenylist);
-  if (reason) return { ok: false, error: reason };
+  const reason = await tabBlockReason(tab, settings.domainDenylist);
+  if (reason) return { ok: false, error: reason, needsPermission: reason === NO_TAB_ACCESS_MSG };
 
   if (tab.discarded) {
     await chrome.tabs.reload(tabId);
@@ -457,10 +484,8 @@ async function snapshotTab(args: Record<string, unknown>, denylist: string[]) {
   if (tabId === null) {
     return textResult('browser_snapshot_tab requires a numeric tabId (get one from browser_list_tabs).');
   }
-  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
-
   let tab = await chrome.tabs.get(tabId);
-  const reason = tabExclusionReason(tab, denylist);
+  const reason = await tabBlockReason(tab, denylist);
   if (reason) return textResult(reason);
 
   if (tab.discarded) {
@@ -499,18 +524,21 @@ interface InteractStep {
   timeout?: unknown;
 }
 
-async function interactTab(args: Record<string, unknown>, denylist: string[], callerTabId?: number) {
+async function interactTab(
+  args: Record<string, unknown>,
+  denylist: string[],
+  callerTabId?: number,
+  expectedLabels?: Record<string, string>,
+) {
   const tabId = parseTabId(args.tabId);
   if (tabId === null) return textResult('browser_interact_tab requires a numeric tabId.');
   if (callerTabId != null && tabId === callerTabId) return textResult('Refusing to interact with the AI chat tab.');
-
-  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
 
   // Re-checked before every step: a click or Enter can navigate the tab onto a blocked site.
   // Also checks pendingUrl, so a navigation still in flight to a blocked site stops the batch.
   const blocked = async () => {
     const t = await chrome.tabs.get(tabId);
-    return tabExclusionReason(t, denylist) ?? (t.pendingUrl ? tabExclusionReason({ ...t, url: t.pendingUrl }, denylist) : null);
+    return (await tabBlockReason(t, denylist)) ?? (t.pendingUrl ? tabBlockReason({ ...t, url: t.pendingUrl }, denylist) : null);
   };
   const reason = await blocked();
   if (reason) return textResult(reason);
@@ -534,6 +562,7 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
 
   const VALID = ['click', 'fill', 'select', 'hover', 'check', 'uncheck', 'press', 'press_enter', 'scroll', 'get', 'wait'];
   const results: string[] = [];
+  const filled = new Set<number>(); // our own fill/select changes what an unlabelled field reads as
 
   for (let i = 0; i < steps.length; i++) {
     const s = steps[i];
@@ -567,6 +596,21 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
     const getKind = s.get != null ? String(s.get) : null;
     const attr = s.attr != null ? String(s.attr) : null;
 
+    // The tags may belong to a newer snapshot, or the row may show something else by now.
+    const expected = expectedLabels?.[i];
+    if (typeof expected === 'string' && index !== null && !filled.has(index)) {
+      const [now] = await chrome.scripting.executeScript({
+        target: { tabId },
+        func: snapshotInteractive,
+        args: [0, '', '', index],
+      });
+      const label = now?.result?.elements[0]?.label;
+      if (label === undefined || normLabel(label) !== normLabel(expected)) {
+        results.push(`step ${i + 1} ${action}: stopped. The page changed, take a new snapshot.`);
+        break;
+      }
+    }
+
     const [inj] = await chrome.scripting.executeScript({
       target: { tabId },
       func: doInteract,
@@ -583,19 +627,18 @@ async function interactTab(args: Record<string, unknown>, denylist: string[], ca
     // A click/Enter may navigate — settle before the next step so re-injection hits the new context.
     if (r.urlChanged) await waitForComplete(tabId, 4000);
     if (!r.ok) break;
+    if (index !== null && (action === 'fill' || action === 'select')) filled.add(index);
   }
 
   const finalTab = await chrome.tabs.get(tabId);
-  return textResult(results.join('\n') + `\nFinal URL: ${finalTab.url}`);
+  return textResult(results.join('\n') + `\nFinal URL: ${finalTab.url ?? '(a site that is not allowed)'}`);
 }
 
 async function waitTab(args: Record<string, unknown>, denylist: string[]) {
   const tabId = parseTabId(args.tabId);
   if (tabId === null) return textResult('browser_wait requires a numeric tabId.');
-  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
-
   const tab = await chrome.tabs.get(tabId);
-  const reason = tabExclusionReason(tab, denylist);
+  const reason = await tabBlockReason(tab, denylist);
   if (reason) return textResult(reason);
 
   const kind = String(args.wait ?? 'load');
@@ -603,7 +646,7 @@ async function waitTab(args: Record<string, unknown>, denylist: string[]) {
   const timeout = Math.min(Number(args.timeout) || 6000, 20000);
   const w = await runWait(tabId, kind, arg, timeout);
   const finalTab = await chrome.tabs.get(tabId);
-  return textResult(`${w.note}\nURL: ${finalTab.url}`);
+  return textResult(`${w.note}\nURL: ${finalTab.url ?? '(a site that is not allowed)'}`);
 }
 
 async function getSelection(args: Record<string, unknown>, denylist: string[]) {
@@ -617,9 +660,8 @@ async function getSelection(args: Record<string, unknown>, denylist: string[]) {
   }
   if (!tab || tabId === null) return textResult('No tab found to read a selection from.');
 
-  const reason = tabExclusionReason(tab, denylist);
+  const reason = await tabBlockReason(tab, denylist);
   if (reason) return textResult(reason);
-  if (!(await hasAllUrls())) return textResult(NEED_PERMISSION_MSG);
 
   const [injection] = await chrome.scripting.executeScript({ target: { tabId }, func: extractSelection });
   const data = injection?.result;
@@ -641,7 +683,9 @@ async function openTab(args: Record<string, unknown>, denylist: string[]) {
   if (EXCLUDED_HOSTS.some(h => host === h || host.endsWith(`.${h}`))) return textResult('Browser store pages cannot be opened.');
   if (isDeniedHostname(host, denylist)) return textResult('That destination is on your denylist.');
   const tab = await chrome.tabs.create({ url: raw, active: !args.background });
-  return textResult(JSON.stringify({ tabId: tab.id, url: raw }, null, 2));
+  const note = (await canAccess(raw)) ? '' : `\n${siteNotAllowed(u.hostname)}`;
+  const text = JSON.stringify({ tabId: tab.id, url: raw }, null, 2) + note;
+  return note ? siteResult(text, u) : textResult(text);
 }
 
 async function navigate(args: Record<string, unknown>, denylist: string[], callerTabId?: number) {
@@ -650,7 +694,7 @@ async function navigate(args: Record<string, unknown>, denylist: string[], calle
   if (callerTabId != null && tabId === callerTabId) return textResult('Refusing to navigate the AI chat tab.');
 
   const tab = await chrome.tabs.get(tabId);
-  const reason = tabExclusionReason(tab, denylist);
+  const reason = await tabBlockReason(tab, denylist);
   if (reason) return textResult(reason);
 
   const navAction = args.action != null ? String(args.action) : '';
@@ -685,14 +729,16 @@ async function navigate(args: Record<string, unknown>, denylist: string[], calle
   if (isDeniedHostname(host, denylist)) return textResult('That destination is on your denylist.');
 
   await chrome.tabs.update(tabId, { url: raw });
-  return textResult(`Navigated tab ${tabId} to ${raw}.`);
+  const note = (await canAccess(raw)) ? '' : ` ${siteNotAllowed(u.hostname)}`;
+  const text = `Navigated tab ${tabId} to ${raw}.${note}`;
+  return note ? siteResult(text, u) : textResult(text);
 }
 
 async function focusTab(args: Record<string, unknown>, denylist: string[]) {
   const tabId = parseTabId(args.tabId);
   if (tabId === null) return textResult('browser_focus_tab requires a numeric tabId.');
   const tab = await chrome.tabs.get(tabId);
-  const reason = tabExclusionReason(tab, denylist);
+  const reason = await tabBlockReason(tab, denylist);
   if (reason) return textResult(reason);
   await chrome.tabs.update(tabId, { active: true });
   if (tab.windowId != null) await chrome.windows.update(tab.windowId, { focused: true });
@@ -704,7 +750,7 @@ async function closeTab(args: Record<string, unknown>, denylist: string[], calle
   if (tabId === null) return textResult('browser_close_tab requires a numeric tabId.');
   if (callerTabId != null && tabId === callerTabId) return textResult('Refusing to close the AI chat tab.');
   const tab = await chrome.tabs.get(tabId);
-  const reason = tabExclusionReason(tab, denylist);
+  const reason = await tabBlockReason(tab, denylist);
   if (reason) return textResult(reason);
   await chrome.tabs.remove(tabId);
   return textResult(`Closed tab ${tabId}.`);

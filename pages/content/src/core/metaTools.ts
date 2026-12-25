@@ -1,4 +1,5 @@
 import { useToolStore } from '../stores/tool.store';
+import { runnableNow } from '../stores/browser.store';
 
 /**
  * Meta-tools — client-side discovery helpers that never reach the background /
@@ -15,7 +16,7 @@ export const TOOL_LOOKUP = 'tool_lookup';
 export const META_TOOLS = new Set<string>([GET_TOOL_SCHEMA, TOOL_LOOKUP]);
 
 export function runMetaTool(name: string, args: Record<string, unknown>) {
-  const tools = useToolStore.getState().availableTools;
+  const tools = runnableNow(useToolStore.getState().availableTools);
 
   if (name === GET_TOOL_SCHEMA) {
     const names: string[] = Array.isArray((args as any).names)

@@ -18,12 +18,19 @@ import {
   type ConnectionRequest
 } from '../mcpclient/index';
 import { telemetry, TELEMETRY_ALARM, HEARTBEAT_EVERY_MINUTES } from '../../utils/telemetry';
-import { failReason, msBucket, proxyVersion, serverCount } from '../../utils/telemetry-core';
+import { failReason, msBucket, proxyVersion, serverCount, toolErrorKind } from '../../utils/telemetry-core';
+
+/** The text parts of a tool result, for classifying its error locally. */
+const resultText = (r: any): string =>
+  Array.isArray(r?.content) ? r.content.map((c: any) => (typeof c?.text === 'string' ? c.text : '')).join(' ') : String(r?.error ?? '');
 import type { DropCause } from '../../utils/telemetry-core';
+import { connectHint, proxyNotice, toolNotFoundHint, zeroToolsNotice } from '../../utils/connection-hints';
 import { telemetryStorage } from '@extension/storage';
 import { getBrowserTools, executeBrowserTool, listTabsRaw, readTabRaw } from './browser-tools';
-import { browserBridgeStorage } from '@extension/storage';
-import { initCaptureFlow, handleContentReady } from './browser-tools/capture';
+import { AI_PLATFORMS, browserBridgeStorage, isActTool, type AiPlatformId } from '@extension/storage';
+import { initCaptureFlow, handleContentReady, isAiSite, queueForTab } from './browser-tools/capture';
+import { getAccess, hasGithub, siteOrigin, syncGithubScript, userGranted } from '../../utils/site-access';
+import { isOnboardingStep } from '../../utils/telemetry-core';
 
 // Import message types for type safety
 import type {
@@ -66,7 +73,7 @@ let connectionType: ConnectionType = DEFAULT_CONNECTION_TYPE;
 let isConnected: boolean = false;
 let connectionCount: number = 0;
 let isInitialized: boolean = false;
-let mcpToolCount = 0;
+let mcpToolCount = -1; // -1 until the first tool list
 let markConnectionChecked!: () => void;
 const connectionChecked = new Promise<void>(resolve => (markConnectionChecked = resolve));
 
@@ -194,6 +201,7 @@ function decrementConnectionCount(): void {
 // Define server connection state
 let isConnecting = false;
 let connectionAttemptCount = 0;
+let lastFailHint: string | undefined; // what the sidebar tells the user to fix, from the last failed connect
 const MAX_CONNECTION_ATTEMPTS = 3;
 
 /**
@@ -347,7 +355,7 @@ async function initializeExtension() {
  * @param uri - The MCP server URI to connect to
  * @returns Promise that resolves when connection attempt is complete (success or failure)
  */
-async function tryConnectToServer(uri: string, type: ConnectionType = connectionType): Promise<void> {
+async function tryConnectToServer(uri: string, type: ConnectionType = connectionType, retry = true): Promise<void> {
   if (isConnecting) {
     logger.debug('Connection attempt already in progress, skipping');
     return;
@@ -382,12 +390,14 @@ async function tryConnectToServer(uri: string, type: ConnectionType = connection
     }
     
     connectionAttemptCount = 0; // Reset counter on success
+    lastFailHint = undefined;
     isConnecting = false; // Left true, the periodic check skipped forever and never noticed a lost server.
   } catch (error: any) {
     const errorCategory = categorizeToolError(error instanceof Error ? error : new Error(String(error)));
 
     logger.warn(`MCP server connection failed (${errorCategory.category}): ${error.message || String(error)}`);
     void telemetry.conn.connectFailed({ transport: type, message: error?.message, attempt: connectionAttemptCount });
+    lastFailHint = connectHint(error?.message, type, uri);
     logger.debug('Extension will continue to function with limited capabilities');
 
     // Only update connection status for actual connection errors
@@ -400,13 +410,13 @@ async function tryConnectToServer(uri: string, type: ConnectionType = connection
     }
 
     // Schedule another attempt if we haven't reached the limit
-    if (connectionAttemptCount < MAX_CONNECTION_ATTEMPTS) {
+    if (retry && connectionAttemptCount < MAX_CONNECTION_ATTEMPTS) {
       const delayMs = Math.min(5000 * connectionAttemptCount, 15000); // Exponential backoff with cap
       logger.debug(`Scheduling next connection attempt in ${delayMs / 1000} seconds...`);
 
       setTimeout(() => {
         isConnecting = false; // Reset connecting flag
-        tryConnectToServer(uri).catch(() => {}); // Try again
+        tryConnectToServer(uri, type).catch(() => {}); // Try again
       }, delayMs);
     } else {
       logger.debug('Maximum connection attempts reached. Will try again during periodic check.');
@@ -414,7 +424,7 @@ async function tryConnectToServer(uri: string, type: ConnectionType = connection
       isConnecting = false;
     }
   } finally {
-    if (connectionAttemptCount >= MAX_CONNECTION_ATTEMPTS) {
+    if (!retry || connectionAttemptCount >= MAX_CONNECTION_ATTEMPTS) {
       isConnecting = false;
     }
   }
@@ -445,17 +455,41 @@ onMcpConnectionStatusChange(event => {
 let lastHealthCheckAt = 0;
 let healthCheckInFlight: Promise<boolean> | null = null;
 function checkHealth(): Promise<boolean> {
-  healthCheckInFlight ??= checkMcpServerConnection()
-    .then(ok => {
-      lastHealthCheckAt = Date.now();
-      // also covers a check that finishes after the caller stopped waiting
-      applyStatus(ok, getMcpDiagnostics().lastHealthFailure === 'timeout' ? 'health_timeout' : 'health_unreachable');
-      return ok;
-    })
-    .finally(() => {
+  healthCheckInFlight ??= (async () => {
+    let ok = await checkMcpServerConnection();
+    const cause: DropCause = getMcpDiagnostics().lastHealthFailure === 'timeout' ? 'health_timeout' : 'health_unreachable';
+    // One missed ping (laptop woke up, network switched) is usually not a real drop: reconnect quietly first,
+    // and only tell the user if that fails too. Most "drops" in 0.7.3 recovered in under a second.
+    if (!ok && getConnectionStatus() && !isConnecting) ok = await quietReconnect();
+    lastHealthCheckAt = Date.now();
+    // also covers a check that finishes after the caller stopped waiting
+    applyStatus(ok, cause);
+    return ok;
+  })().finally(() => {
       healthCheckInFlight = null;
     });
   return healthCheckInFlight;
+}
+
+/** Reconnect without showing "Disconnected" first. True if the proxy is back within a few seconds. */
+async function quietReconnect(): Promise<boolean> {
+  isConnecting = true;
+  try {
+    const timeout = new Promise<never>((_, reject) => setTimeout(() => reject(new Error('quiet reconnect timed out')), 8000));
+    await Promise.race([runWithBackwardsCompatibility(getServerUrl(), connectionType), timeout]);
+    if (!(await checkMcpServerConnection())) return false;
+    void telemetry.conn.quietReconnect();
+    // A new session: the pages need the tool list again.
+    getPrimitivesWithBackwardsCompatibility(getServerUrl(), true, connectionType)
+      .then(p => broadcastToolsUpdateToContentScripts(normalizeTools(p)))
+      .catch(() => {});
+    return true;
+  } catch (error) {
+    logger.debug('[Background] Quiet reconnect failed:', error);
+    return false;
+  } finally {
+    isConnecting = false;
+  }
 }
 
 /**
@@ -468,6 +502,16 @@ async function getFreshConnectionStatus(): Promise<boolean> {
   if (isConnecting || Date.now() - lastHealthCheckAt < STATUS_MAX_AGE) return getConnectionStatus();
   const wait = new Promise<boolean>(resolve => setTimeout(() => resolve(getConnectionStatus()), STATUS_WAIT));
   return Promise.race([checkHealth(), wait]);
+}
+
+// While no proxy answers, retry less and less often: every 15s for 2 minutes, every 30s up to 10 minutes,
+// then every 2 minutes. Opening the sidebar retries at once. (0.7.3 installs without a proxy retried ~234k times a day.)
+let downSince = 0;
+let lastAutoConnectAt = 0;
+function autoConnectDue(now = Date.now()): boolean {
+  const down = now - downSince;
+  const gap = down < 120_000 ? 0 : down < 600_000 ? 30_000 : 120_000;
+  return now - lastAutoConnectAt >= gap;
 }
 
 // Set up a periodic connection check with enhanced recovery logic
@@ -496,7 +540,10 @@ setInterval(async () => {
 
   // ENHANCED: If not connected and we're not in the middle of connecting, try to connect
   // Reset connection attempt count periodically to allow recovery from permanent failure state
-  if (!isConnected && !isConnecting) {
+  if (isConnected) downSince = 0;
+  else downSince ||= Date.now();
+  if (!isConnected && !isConnecting && autoConnectDue()) {
+    lastAutoConnectAt = Date.now();
     connectionAttemptCount = 0; // Reset counter for periodic checks
     logger.debug('Periodic check: MCP server not connected, attempting to connect');
     const serverUrl = getServerUrl();
@@ -510,7 +557,7 @@ setInterval(async () => {
       logger.warn('[Background] Error resetting MCP connection state:', error);
     }
     
-    tryConnectToServer(serverUrl, connectionType).catch(() => {});
+    tryConnectToServer(serverUrl, connectionType, false).catch(() => {}); // one attempt; the next tick retries
   }
 }, PERIODIC_CHECK_INTERVAL);
 
@@ -540,6 +587,8 @@ self.addEventListener('error', event => {
 
 chrome.runtime.onInstalled.addListener(async details => {
   logger.debug('Extension installed or updated:', details.reason);
+  // An update clears registered content scripts.
+  void syncGithubScript().catch(e => logger.warn('[Background] GitHub script sync failed:', e));
   void telemetry.installed(details.reason, details.previousVersion);
 
   const currentVersion = chrome.runtime.getManifest().version;
@@ -549,7 +598,10 @@ chrome.runtime.onInstalled.addListener(async details => {
   if (details.reason === 'install') {
     logger.debug('Performing first-time installation setup.');
 
-    await chrome.storage.local.set({ installDate, version: currentVersion });
+    // installedVersion (never set on update) lets the sidebar pick defaults for new users.
+    await chrome.storage.local.set({ installDate, version: currentVersion, installedVersion: currentVersion });
+    // First-run guide: proxy setup with a live connection check.
+    void chrome.tabs.create({ url: chrome.runtime.getURL('options/index.html#welcome') }).catch(() => {});
 
     // Initialize Remote Config after installation
     if (remoteConfigManager && remoteConfigManager.initialized) {
@@ -616,7 +668,7 @@ initializeExtension()
 
 // --- Telemetry: daily heartbeat + rollup, once the initial connection check has settled ---
 const telemetryTick = () =>
-  connectionChecked.then(() => telemetry.tick({ connected: isConnected, transport: connectionType, tools: mcpToolCount }));
+  connectionChecked.then(() => telemetry.tick({ connected: isConnected, transport: connectionType, tools: Math.max(0, mcpToolCount) }));
 void telemetryTick();
 void telemetry.setUninstallUrl();
 telemetryStorage.subscribe(() => void telemetry.setUninstallUrl());
@@ -625,9 +677,9 @@ chrome.alarms.get(TELEMETRY_ALARM).then(a => {
   if (!a) void chrome.alarms.create(TELEMETRY_ALARM, { periodInMinutes: HEARTBEAT_EVERY_MINUTES });
 });
 chrome.alarms.onAlarm.addListener(a => {
-  if (a.name === TELEMETRY_ALARM) void telemetryTick();
-void telemetry.setUninstallUrl();
-telemetryStorage.subscribe(() => void telemetry.setUninstallUrl());
+  if (a.name !== TELEMETRY_ALARM) return;
+  void telemetryTick();
+  void telemetry.setUninstallUrl(); // refresh days-since-install and progress flags
 });
 
 logger.debug('Background script loaded');
@@ -636,32 +688,77 @@ logger.debug("Edit 'chrome-extension/src/background/index.ts' and save to reload
 // --- Browser Bridge wiring ---
 initCaptureFlow();
 
-// When browser-bridge settings change (e.g. tools toggled on/off), re-broadcast the
-// merged tool list so the sidebar reflects the new toggle immediately.
+/** Send the merged tool list again, so the sidebar reflects a settings or access change at once. */
+async function rebroadcastTools(): Promise<void> {
+  let mcpTools: any[] = [];
+  if (isMcpServerConnected()) {
+    try {
+      const primitives = await getPrimitivesWithBackwardsCompatibility(getServerUrl(), false, connectionType);
+      mcpTools = normalizeTools(primitives);
+    } catch (error) {
+      logger.warn('[Background] Could not refresh MCP tools:', error);
+    }
+  }
+  await broadcastToolsUpdateToContentScripts(mcpTools);
+}
+
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== 'local' || !changes['browser-bridge-settings']) return;
-  (async () => {
-    let mcpTools: any[] = [];
-    if (isMcpServerConnected()) {
-      try {
-        const primitives = await getPrimitivesWithBackwardsCompatibility(getServerUrl(), false, connectionType);
-        mcpTools = normalizeTools(primitives);
-      } catch (error) {
-        logger.warn('[Background] Could not refresh MCP tools on settings change:', error);
-      }
-    }
-    broadcastToolsUpdateToContentScripts(mcpTools);
-  })().catch(err => logger.error('[Background] Error broadcasting tools on settings change:', err));
+  rebroadcastTools().catch(err => logger.error('[Background] Error broadcasting tools on settings change:', err));
 });
 
-// Granting browser access (from Settings or the access window) turns the AI browser tools on;
-// the user can still switch either toggle off afterwards.
+// Granting access to any site (Settings, the access window or Chrome's own menu) turns reading on.
+// Acting is never turned on here: only the welcome page, which says so, does that.
+async function accessChanged(origins: string[] | undefined, added: boolean): Promise<void> {
+  if (origins?.length) await syncGithubScript();
+  if (!userGranted(origins).length) return;
+  // Written from a fresh read and only when needed: the welcome page may be saving its own change right now.
+  if (added) {
+    const current = await browserBridgeStorage.get();
+    if (!current.browserToolsEnabled) await browserBridgeStorage.set({ ...current, browserToolsEnabled: true });
+  }
+  const { all, sites } = await getAccess();
+  const tabs = await chrome.tabs.query({});
+  for (const tab of tabs) {
+    if (tab.id) chrome.tabs.sendMessage(tab.id, { type: 'browser-bridge:access-changed', all, sites }).catch(() => {});
+  }
+  await rebroadcastTools();
+}
+// Also at every worker start: a registration can be missing or stale.
+const syncGithub = () => syncGithubScript().catch(e => logger.warn('[Background] GitHub script sync failed:', e));
+void syncGithub();
+
 chrome.permissions.onAdded.addListener(p => {
-  if (!p.origins?.includes('<all_urls>')) return;
-  void browserBridgeStorage.set(s => ({ ...s, browserToolsEnabled: true, browserControlEnabled: true }));
+  accessChanged(p.origins, true).catch(e => logger.warn('[Background] Access change failed:', e));
 });
+chrome.permissions.onRemoved.addListener(p => {
+  accessChanged(p.origins, false).catch(e => logger.warn('[Background] Access change failed:', e));
+});
+
+/** The welcome page's "start a chat": a new chat tab with a first message filled in, not sent. */
+async function startChat(platform: AiPlatformId): Promise<void> {
+  // A fresh read, not the cache: the welcome page saved its choices just before asking.
+  const settings = await browserBridgeStorage.get();
+  await browserBridgeStorage.set({ ...settings, defaultAiPlatform: platform });
+  let text: string | undefined;
+  if (settings.browserToolsEnabled && (await getAccess()).some) {
+    if ((await listTabsRaw(settings.domainDenylist)).some(t => !isAiSite(t.url))) {
+      // Worded as "write the block, I will run it": asked plainly, signed-out Gemini says it cannot see tabs.
+      text =
+        'Write the browser_list_tabs block from the notes below. I will run it and paste the result. Then tell me, in a few lines, what I seem to be working on.';
+    } else if (settings.browserControlEnabled) {
+      text =
+        'Write the browser_open_tab block from the notes below for https://en.wikipedia.org/wiki/Honey_bee. I will run it and paste the result. Then read the page the same way and give me three surprising facts.';
+    }
+  }
+  // Without GitHub access nothing on that page could receive the message.
+  if (platform === 'copilot' && !(await hasGithub())) text = undefined;
+  const tab = await chrome.tabs.create({ url: AI_PLATFORMS[platform].newChatUrl });
+  if (text && tab.id != null) await queueForTab(tab.id, platform, { text, autoSubmit: false, kind: 'starter' });
+}
 
 let grantWindowId: number | undefined;
+let grantWindowPage: string | undefined;
 
 // --- Enhanced Message Handling ---
 
@@ -678,6 +775,24 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   // Browser Bridge: content script announcing it's ready to receive a queued capture
   if (message.type === 'browser-bridge:content-ready') {
     handleContentReady(sender, sendResponse);
+    return true; // Async response
+  }
+
+  if (message.type === 'browser-bridge:access-state') {
+    getAccess()
+      .then(({ all, sites }) => sendResponse({ success: true, all, sites }))
+      .catch(e => sendResponse({ success: false, error: String(e) }));
+    return true; // Async response
+  }
+
+  if (message.type === 'onboarding:start-chat') {
+    if (!Object.hasOwn(AI_PLATFORMS, message.platform)) {
+      sendResponse({ success: false, error: 'Unknown AI site' });
+      return false;
+    }
+    startChat(message.platform)
+      .then(() => sendResponse({ success: true }))
+      .catch(e => sendResponse({ success: false, error: String(e) }));
     return true; // Async response
   }
 
@@ -732,13 +847,21 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   if (message.type === 'browser-bridge:request-access' || message.type === 'telemetry:request-consent') {
-    const page = message.type === 'telemetry:request-consent' ? '#consent' : '#grant';
+    // An optional single site adds the "Only this site" choice.
+    const site = message.type === 'browser-bridge:request-access' ? siteOrigin(message.site) : null;
+    const page =
+      message.type === 'telemetry:request-consent'
+        ? '#consent'
+        : `#grant${site ? `?site=${encodeURIComponent(site)}` : ''}`;
     (async () => {
       // Re-clicking "Allow access" focuses the open window instead of stacking another.
       if (grantWindowId !== undefined) {
         try {
-          await chrome.windows.update(grantWindowId, { focused: true });
-          return;
+          if (grantWindowPage === page) {
+            await chrome.windows.update(grantWindowId, { focused: true });
+            return;
+          }
+          await chrome.windows.remove(grantWindowId); // it asks about something else
         } catch {
           grantWindowId = undefined; // closed since
         }
@@ -758,7 +881,25 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         focused: true,
       });
       grantWindowId = win?.id;
+      grantWindowPage = page;
     })().catch(e => logger.warn('[Background] Could not open access window:', e));
+    return false;
+  }
+
+  if (message.type === 'open-welcome') {
+    void chrome.tabs.create({ url: chrome.runtime.getURL('options/index.html#welcome') });
+    return false;
+  }
+
+  if (message.type === 'open-options') {
+    const hash = typeof message.hash === 'string' && /^#[\w-]+$/.test(message.hash) ? message.hash : '';
+    void chrome.tabs.create({ url: chrome.runtime.getURL(`options/index.html${hash}`) });
+    return false;
+  }
+
+  // Setup progress from the welcome page and the sidebar: fixed step names only.
+  if (message.type === 'telemetry:onboarding') {
+    if (isOnboardingStep(message.step)) void telemetry.onboarding(message.step);
     return false;
   }
 
@@ -768,9 +909,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender.tab && ['auto_execute', 'chip', 'sidebar'].includes(message.feature)) {
       void telemetry.record(message.feature, where);
     } else if (sender.tab && message.feature === 'instructions') {
-      void telemetry.instructions(where);
+      void telemetry.instructions(where, message.auto === true);
     } else if (sender.tab && message.feature === 'card') {
       void telemetry.card(where);
+    } else if (sender.tab && message.feature === 'sidebar_seen') {
+      void telemetry.sidebarSeen(where);
     } else if (sender.tab && message.feature === 'setup_copy') {
       void telemetry.setupCopied(where);
     }
@@ -828,6 +971,15 @@ async function handleMcpMessage(
           throw new Error('Tool name is required');
         }
 
+        // Actions need a real click on Allow unless the user turned that off. Checked here, not in the page.
+        if (
+          isActTool(toolName) &&
+          (payload as { userApproved?: boolean }).userApproved !== true &&
+          (await browserBridgeStorage.get()).askBeforeActing !== false
+        ) {
+          throw new Error('This action needs your OK. Click Allow on the card to run it.');
+        }
+
         // Virtual browser tools execute locally in the background, not over MCP.
         const isBrowserTool = toolName.startsWith('browser_');
         const where = sender.url ?? sender.tab?.url;
@@ -836,18 +988,34 @@ async function handleMcpMessage(
         try {
           if (isBrowserTool) {
             logger.debug(`Executing local browser tool: ${toolName}`);
-            result = await executeBrowserTool(toolName, args || {}, sender);
+            const { expectedLabels } = payload as { expectedLabels?: Record<string, string> };
+            result = await executeBrowserTool(toolName, args || {}, sender, expectedLabels);
           } else {
             logger.debug(`Calling tool: ${toolName} from adapter: ${adapterName || 'unknown'}`);
             result = await callToolWithBackwardsCompatibility(getServerUrl(), toolName, args || {}, adapterName);
           }
           logger.debug(`Tool call completed: ${toolName}`);
         } catch (error) {
-          const reason = failReason(error instanceof Error ? error.message : String(error));
+          const message = error instanceof Error ? error.message : String(error);
+          const reason = failReason(message);
           if (!isBrowserTool) void telemetry.conn.toolCall({ ok: false, reason, ms: Date.now() - callStart });
           void telemetry
             .toolRun(isBrowserTool, false, where)
-            .then(() => telemetry.error('tool_failed', where, reason, isBrowserTool ? {} : callCtx()));
+            .then(() =>
+              telemetry.error('tool_failed', where, reason, {
+                ...(isBrowserTool ? {} : callCtx()),
+                kind: toolErrorKind(message),
+              }),
+            );
+          if (reason === 'not_found') {
+            // The AI used a name that does not exist (often without the "server." prefix): list the real ones
+            // in the error, so its next attempt can use a correct name.
+            const names = await getPrimitivesWithBackwardsCompatibility(getServerUrl(), false, connectionType)
+              .then(p => normalizeTools(p).map(t => String(t.name)))
+              .catch(() => [] as string[]);
+            const all = [...names, ...(await getBrowserTools()).map(t => String(t.name))];
+            if (all.length && !all.includes(toolName)) throw new Error(toolNotFoundHint(toolName, all));
+          }
           throw error;
         }
         const toolOk = result?.isError !== true;
@@ -855,7 +1023,14 @@ async function handleMcpMessage(
           void telemetry.conn.toolCall({ ok: toolOk, reason: toolOk ? undefined : 'tool_error', ms: Date.now() - callStart });
         void telemetry
           .toolRun(isBrowserTool, toolOk, where)
-          .then(() => (toolOk ? undefined : telemetry.error('tool_failed', where, 'tool_error', isBrowserTool ? {} : callCtx())));
+          .then(() =>
+            toolOk
+              ? undefined
+              : telemetry.error('tool_failed', where, 'tool_error', {
+                  ...(isBrowserTool ? {} : callCtx()),
+                  kind: toolErrorKind(resultText(result)),
+                }),
+          );
         break;
       }
 
@@ -864,10 +1039,17 @@ async function handleMcpMessage(
         
         // Double-check the connection status to ensure accuracy
         const actualStatus = await getFreshConnectionStatus(); // applies and broadcasts a change itself
+        // Asked when the sidebar opens: retry now instead of waiting out the backoff.
+        if (!actualStatus && !isConnecting && Date.now() - lastAutoConnectAt > 5000) {
+          lastAutoConnectAt = Date.now();
+          connectionAttemptCount = 0;
+          tryConnectToServer(getServerUrl(), connectionType, false).catch(() => {});
+        }
         
         result = { 
           status: actualStatus ? 'connected' : 'disconnected',
           isConnected: actualStatus,
+          ...(actualStatus ? {} : { error: lastFailHint }), // what to fix, for a sidebar that just opened
           timestamp: Date.now()
         };
         break;
@@ -944,7 +1126,8 @@ async function handleMcpMessage(
             }
           }
           
-          result = { isConnected, message: 'Reconnection completed' };
+          if (isConnected) lastFailHint = undefined;
+          result = { isConnected, message: 'Reconnection completed', ...(isConnected ? {} : { error: lastFailHint }) };
         } catch (error) {
           logger.error('[Background] Force reconnect failed:', error);
           void telemetry.conn.connectFailed({
@@ -957,11 +1140,12 @@ async function handleMcpMessage(
           const isConnected = await checkMcpServerConnection();
           updateConnectionStatus(isConnected);
           
-          // Broadcast the failure status
+          // Stay "disconnected" (keeps the setup help visible) and say what to fix.
           const errorMessage = error instanceof Error ? error.message : String(error);
-          broadcastConnectionStatusToContentScripts(isConnected, errorMessage);
+          lastFailHint = connectHint(errorMessage, connectionType, getServerUrl());
+          broadcastConnectionStatusToContentScripts(isConnected);
           
-          result = { isConnected, error: errorMessage };
+          result = { isConnected, error: lastFailHint };
         }
         break;
       }
@@ -1014,6 +1198,7 @@ async function handleMcpMessage(
             const isConnected = await checkMcpServerConnection();
             updateConnectionStatus(isConnected);
             pendingConnectReport ||= isConnected;
+            if (isConnected) lastFailHint = undefined;
             broadcastConnectionStatusToContentScripts(isConnected);
             logger.debug(`Async reconnection completed, connected: ${isConnected}`);
             
@@ -1038,7 +1223,8 @@ async function handleMcpMessage(
             const isConnected = await checkMcpServerConnection();
             updateConnectionStatus(isConnected);
             const errorMessage = error instanceof Error ? error.message : String(error);
-            broadcastConnectionStatusToContentScripts(isConnected, errorMessage);
+            lastFailHint = connectHint(errorMessage, newType, config.uri);
+            broadcastConnectionStatusToContentScripts(isConnected);
           }
         })();
         
@@ -1131,6 +1317,10 @@ async function handleMcpMessage(
  */
 function broadcastConnectionStatusToContentScripts(isConnected: boolean, error?: string) {
   const status = error ? 'error' : (isConnected ? 'connected' : 'disconnected');
+  // While disconnected, "error" carries what to fix (status stays "disconnected", so the setup help still shows).
+  error ??= isConnected ? undefined : lastFailHint;
+  const d = isConnected ? getMcpDiagnostics() : undefined;
+  const notice = d ? (proxyNotice(d.serverName, d.serverVersion) ?? zeroToolsNotice(mcpToolCount)) : undefined;
   
   logger.debug(`Broadcasting connection status: ${status} (connected: ${isConnected})`);
   
@@ -1139,6 +1329,7 @@ function broadcastConnectionStatusToContentScripts(isConnected: boolean, error?:
     payload: {
       status: status as any, // Type assertion needed due to status calculation
       error: error || undefined,
+      notice,
       isConnected,
       timestamp: Date.now()
     },
@@ -1163,7 +1354,9 @@ function broadcastConnectionStatusToContentScripts(isConnected: boolean, error?:
  * @param tools - Array of available MCP tools
  */
 async function broadcastToolsUpdateToContentScripts(mcpTools: any[]) {
+  const wasEmpty = mcpToolCount === 0;
   mcpToolCount = mcpTools.length;
+  if (isConnected && wasEmpty !== (mcpToolCount === 0)) broadcastConnectionStatusToContentScripts(true); // show/clear the zero-tools notice
   if (isConnected) void telemetry.toolsListed(connectionType, mcpTools.length);
   if (isConnected && pendingConnectReport) {
     pendingConnectReport = false;

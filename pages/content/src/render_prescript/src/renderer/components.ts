@@ -4,6 +4,20 @@ import { storeExecutedFunction, generateContentSignature } from '../mcpexecute/s
 import { checkAndDisplayFunctionHistory, createHistoryPanel, updateHistoryPanel } from './functionHistory';
 import { extractJSONParameters, stripLanguageTags, extractCleanContent } from '../parser/jsonFunctionParser';
 import { createLogger } from '@extension/shared/lib/logger';
+import { isActTool, isBrowserToolName } from '@extension/storage';
+import {
+  addBrowserSummary,
+  allowReadingAlways,
+  browserFailed,
+  cardSettings,
+  forgetLabels,
+  isAccessError,
+  mayRun,
+  onboardingStep,
+  plainError,
+  rememberLabels,
+  requestAccess,
+} from './browserCard';
 
 // Add type declarations for the global adapter and mcpClient access
 
@@ -361,7 +375,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
   // Create optimized execute button
   const executeButton = createOptimizedElement('button', {
     className: 'execute-button',
-    innerHTML: `${ICONS.PLAY}<span>Run</span>`,
+    innerHTML: `${ICONS.PLAY}<span>${isBrowserToolName(functionName) ? 'Allow' : 'Run'}</span>`,
     styles: {
       display: 'flex',
       alignItems: 'center',
@@ -393,8 +407,11 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
   // Cache DOM references for performance
   const buttonText = executeButton.querySelector('span')!;
 
-  // Optimized click handler with better performance and mcpClient integration
-  executeButton.onclick = async () => {
+  // Labels on the card right now, for browser_interact_tab.
+  let shownLabels: (() => Record<string, string> | undefined) | undefined;
+
+  // userApproved is true only for a real click; auto-run uses element.click(), which is not one.
+  const runCall = async (userApproved: boolean) => {
     // Batch button state changes
     executeButton.disabled = true;
     buttonText.style.display = 'none';
@@ -442,7 +459,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       if (!mcpClient) {
         resetButtonState();
         setStatus('error');
-        displayResult(resultsPanel, loadingIndicator, false, 'Error: mcpClient not found');
+        displayResult(resultsPanel, loadingIndicator, false, plainError(functionName, 'mcpClient not found'));
         resultsPanel.style.display = 'block';
         return;
       }
@@ -451,7 +468,7 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       if (!mcpClient.isReady || !mcpClient.isReady()) {
         resetButtonState();
         setStatus('error');
-        displayResult(resultsPanel, loadingIndicator, false, 'Error: MCP client not ready');
+        displayResult(resultsPanel, loadingIndicator, false, plainError(functionName, 'client not ready'));
         resultsPanel.style.display = 'block';
         return;
       }
@@ -466,7 +483,11 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
 
       // Call tool using the new mcpClient async API
       try {
-        const result = await mcpClient.callTool(functionName, parameters);
+        const expectedLabels = userApproved ? shownLabels?.() : undefined;
+        forgetLabels(functionName, parameters);
+        const result = await mcpClient.callTool(functionName, parameters, { userApproved, expectedLabels });
+        rememberLabels(functionName, parameters, result);
+        if (isBrowserToolName(functionName) && !browserFailed(functionName, result)) onboardingStep('first_result');
 
         resetButtonState();
         setStatus('success');
@@ -483,17 +504,8 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
       } catch (toolError: any) {
         resetButtonState();
 
-        // Enhanced error handling for connection issues
-        let errorMessage = toolError instanceof Error ? toolError.message : String(toolError);
-
-        // Check for connection-related errors and provide better user feedback
-        if (errorMessage.includes('not connected') || errorMessage.includes('connection')) {
-          errorMessage = 'Connection lost. Please check your MCP server connection.';
-        } else if (errorMessage.includes('timeout')) {
-          errorMessage = 'Request timed out. Please try again.';
-        } else if (errorMessage.includes('server unavailable') || errorMessage.includes('SERVER_UNAVAILABLE')) {
-          errorMessage = 'MCP server is unavailable. Please check the server status.';
-        }
+        const rawMessage = toolError instanceof Error ? toolError.message : String(toolError);
+        const errorMessage = plainError(functionName, rawMessage);
 
         setStatus('error');
         displayResult(resultsPanel, loadingIndicator, false, errorMessage, performance.now() - t0);
@@ -531,9 +543,42 @@ export const addExecuteButton = (blockDiv: HTMLDivElement, rawContent: string): 
     }
   };
 
+  executeButton.onclick = e => {
+    // An untrusted click on an act tool while asking is on does nothing.
+    if (!mayRun(functionName, e.isTrusted)) return;
+    if (e.isTrusted && isBrowserToolName(functionName)) onboardingStep('first_allow');
+    void runCall(e.isTrusted);
+  };
+
   // Batch DOM operations
   fragment.appendChild(executeButton);
   blockDiv.appendChild(fragment);
+
+  if (isBrowserToolName(functionName)) {
+    // Browser cards read top down: who wants what, exactly what happens, then the buttons.
+    const card = blockDiv.closest<HTMLElement>('.function-block');
+    if (card) {
+      const summary = addBrowserSummary(card, functionName, parameters);
+      shownLabels = summary.shownLabels;
+      summary.element.after(blockDiv);
+    }
+
+    if (!isActTool(functionName) && !cardSettings.autoRunReads) {
+      const always = createOptimizedElement('button', {
+        className: 'always-allow-button',
+        textContent: 'Always allow reading',
+        attributes: { type: 'button' },
+      }) as HTMLButtonElement;
+      always.onclick = async e => {
+        if (!e.isTrusted || executeButton.disabled) return;
+        always.remove();
+        onboardingStep('first_allow');
+        await allowReadingAlways().catch(err => logger.warn('Could not save the setting:', err));
+        void runCall(true);
+      };
+      blockDiv.appendChild(always);
+    }
+  }
 
   // Efficiently determine target parent
   const targetParent = blockDiv.classList.contains('function-buttons')
@@ -995,6 +1040,18 @@ const attachResultAsFile = async (
  * @param success Whether the execution was successful
  * @param result Result or error message
  */
+const addAllowAccessButton = (resultsPanel: HTMLElement, site?: string): void => {
+  const button = createOptimizedElement('button', {
+    className: 'allow-access-button',
+    textContent: 'Allow access',
+    attributes: { type: 'button' },
+  }) as HTMLButtonElement;
+  button.onclick = e => {
+    if (e.isTrusted) requestAccess(site);
+  };
+  resultsPanel.querySelector('.result-header')?.after(button);
+};
+
 export const displayResult = (
   resultsPanel: HTMLDivElement,
   loadingIndicator: HTMLDivElement,
@@ -1014,7 +1071,9 @@ export const displayResult = (
     }
 
     // Batch remove existing result content
-    const existingResults = resultsPanel.querySelectorAll('.function-result-success, .function-result-error, .result-header');
+    const existingResults = resultsPanel.querySelectorAll(
+      '.function-result-success, .function-result-error, .result-header, .allow-access-button',
+    );
     existingResults.forEach(el => resultsPanel.removeChild(el));
 
     // Remove previous button container
@@ -1039,10 +1098,10 @@ export const displayResult = (
     // Optimize server error message handling
     if (typeof errorMessage === 'string') {
       const errorMap = {
-        SERVER_UNAVAILABLE: 'Server is disconnected. Please check your connection settings.',
-        CONNECTION_ERROR: 'Connection to server failed. Please try reconnecting.',
-        RECONNECT_ERROR: 'Connection to server failed. Please try reconnecting.',
-        SERVER_ERROR: 'Server error occurred. Please check server status.',
+        SERVER_UNAVAILABLE: 'Your computer connection is off. Check that it is running.',
+        CONNECTION_ERROR: 'Your computer connection failed. Please try reconnecting.',
+        RECONNECT_ERROR: 'Your computer connection failed. Please try reconnecting.',
+        SERVER_ERROR: 'Your computer connection had an error. Check that it is running.',
       };
 
       for (const [key, message] of Object.entries(errorMap)) {
@@ -1071,7 +1130,8 @@ export const displayResult = (
     const left = createOptimizedElement('span', { className: 'result-header-left' });
     left.appendChild(createOptimizedElement('span', { className: `result-status-dot ${ok ? 'ok' : 'err'}` }));
     // Label: function name (or Result/Error), plus #callId when present.
-    const label = ok ? 'Result' : 'Error'; // the card header already names the tool
+    const browser = isBrowserToolName(functionName);
+    const label = browser ? (ok ? 'Done' : "Didn't work") : ok ? 'Result' : 'Error'; // the card header already names the tool
     left.appendChild(createOptimizedElement('span', { className: 'result-label', textContent: label }));
     if (callId) {
       left.appendChild(createOptimizedElement('span', { className: 'result-callid', textContent: `#${callId}` }));
@@ -1152,7 +1212,11 @@ export const displayResult = (
       }
     }
 
-    resultsPanel.appendChild(makeSummaryHeader(true, rawResultText, displayText.length));
+    const failed = isBrowserToolName(functionName) && browserFailed(functionName, result);
+    resultsPanel.appendChild(makeSummaryHeader(!failed, rawResultText, displayText.length));
+    // `site` marks a site that is not allowed yet, even when the open or navigate itself worked.
+    const site = isBrowserToolName(functionName) && typeof result?.site === 'string' ? result.site : undefined;
+    if (site || (failed && isAccessError(rawResultText))) addAllowAccessButton(resultsPanel, site);
 
     const isTruncated = displayText.length > MAX_RESULT_DISPLAY_CHARS;
     const pre = createOptimizedElement('pre', {
@@ -1525,5 +1589,8 @@ export const displayResult = (
 
     resultsPanel.appendChild(makeSummaryHeader(false, errorMessage, errorMessage.length, inline));
     resultsPanel.appendChild(resultContent);
+    if (isBrowserToolName(functionName) && (isAccessError(errorMessage) || /does not have access/.test(errorMessage))) {
+      addAllowAccessButton(resultsPanel);
+    }
   }
 };

@@ -1,7 +1,8 @@
 import type { AdapterPlugin, ChipAnchors } from '../plugins/plugin-types';
 import { createLogger } from '@extension/shared/lib/logger';
 import { useToolStore } from '../stores/tool.store';
-import { generateBrowserPrimer } from '../components/sidebar/Instructions/instructionGeneratorCompact';
+import { runnableNow } from '../stores/browser.store';
+import { generateBrowserPrimer, pointToRequestAbove } from '../components/sidebar/Instructions/instructionGeneratorCompact';
 import { telemetry } from '../utils/telemetry';
 
 const logger = createLogger('InputChips');
@@ -64,13 +65,15 @@ interface CaptureOptions {
   targetElement?: HTMLElement;
   source?: ChipSource;
   label?: string;
+  /** Put the text into the message box itself, never a chip. */
+  raw?: boolean;
 }
 
 /** Derive a human label for a chip from its source hint, falling back to text heuristics. */
 function labelFor(source: ChipSource | undefined, text: string): string {
   switch (source) {
     case 'instructions':
-      return 'MCP Instructions';
+      return 'Instructions';
     case 'tool-result': {
       const m = text.match(/<function_result call_id="(\d+)"/);
       return m ? `Tool result #${m[1]}` : 'Tool result';
@@ -85,7 +88,7 @@ function labelFor(source: ChipSource | undefined, text: string): string {
     default: {
       // Heuristic chain (sidebar + render_prescript callers can't pass a source).
       const lower = text.toLowerCase();
-      if (lower.includes('[start fresh session from here]') || lower.includes('<system>')) return 'MCP Instructions';
+      if (lower.includes('[start fresh session from here]') || lower.includes('<system>')) return 'Instructions';
       const fr = text.match(/<function_result call_id="(\d+)"/);
       if (fr) return `Tool result #${fr[1]}`;
       const tabs = text.match(/^Attached (\d+) browser tabs?/);
@@ -241,7 +244,7 @@ class InputChipManager {
 
   /** Called from pilot insertText. Returns true if the payload was captured as a chip (→ caller returns early). */
   tryCapture(adapter: AdapterPlugin, text: string, options?: CaptureOptions): boolean {
-    if (this.flushing) return false;
+    if (this.flushing || options?.raw) return false;
     const anchors = adapter.getChipAnchors?.();
     if (!anchors) return false;
     // Defensive: an explicit non-input target means a caller wants a specific element — leave it raw.
@@ -308,14 +311,14 @@ class InputChipManager {
     const sections: string[] = [];
 
     const instructions = bySource('instructions');
-    if (instructions.length) sections.push(instructions.map(c => c.text).join('\n\n'));
+    if (instructions.length) sections.push(pointToRequestAbove(instructions.map(c => c.text).join('\n\n'), location.hostname));
 
     // Part 3: browser primer — only when the model got page/tab content but no instructions (this
     // flush and none earlier this session), so it knows the browser tools exist.
     const hasContext = flushed.some(c => c.source === 'tab-content' || c.source === 'capture');
     if (hasContext && !instructions.length && !instructionsFlushedThisSession) {
       const state = useToolStore.getState();
-      const enabled = state.availableTools.filter(t => state.isToolEnabled(t.name));
+      const enabled = runnableNow(state.availableTools.filter(t => state.isToolEnabled(t.name)));
       const primer = generateBrowserPrimer(enabled);
       if (primer) sections.push(primer);
     }
@@ -334,6 +337,11 @@ class InputChipManager {
     const body = sections.join('\n\n');
     // Single neutral divider so the model can tell the typed query from the appended context.
     return body ? `\n\n---\n${body}` : '';
+  }
+
+  /** Whether a chip of this kind is still waiting to be sent. */
+  has(source: ChipSource): boolean {
+    return this.chips.some(c => c.source === source);
   }
 
   /** Called from pilot deactivate()/cleanup(): clears chips, removes UI + listeners + watchdog. */

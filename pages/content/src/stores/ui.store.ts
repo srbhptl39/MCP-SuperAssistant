@@ -59,6 +59,7 @@ export const initialUserPreferences: UserPreferences = {
   customInstructionsEnabled: false,
   promptMode: 'compact', // Default to the token-efficient compact generator
   autoDiscovery: true,   // Auto-run discovery meta-tools even when autoExecute is off
+  autoInsertInstructions: true, // Insert the instructions into a new chat's empty input
   autoInsertDelay: 2,  // Default delay in seconds
   autoExecuteDelay: 2,  // Default delay in seconds
   autoSubmitDelay: 2,   // Default delay in seconds
@@ -73,6 +74,10 @@ const initialState: Omit<UIState, 'toggleSidebar' | 'toggleMinimize' | 'resizeSi
   theme: initialUserPreferences.theme,
   mcpEnabled: true, // Default to enabled - user must explicitly disable MCP
 };
+
+const STORAGE_KEY = 'mcp-super-assistant-ui-store';
+// Read before the store exists: it writes this key on the first change.
+const hadSavedPreferences = localStorage.getItem(STORAGE_KEY) !== null;
 
 export const useUIStore = create<UIState>()(
   devtools(
@@ -280,7 +285,7 @@ export const useUIStore = create<UIState>()(
         },
       }),
       {
-        name: 'mcp-super-assistant-ui-store',
+        name: STORAGE_KEY,
         storage: createJSONStorage(() => localStorage),
         partialize: (state) => ({
           // Persist sidebar state and user preferences
@@ -311,6 +316,18 @@ export const useUIStore = create<UIState>()(
     { name: 'UIStore', store: 'ui' }
   )
 );
+
+// New installs, first visit to a site: the sidebar sits beside the chat instead of over it, and
+// after Allow the result goes back and the AI carries on.
+// installedVersion exists only on installs from 0.8.0 on; running tools still needs the click.
+if (!hadSavedPreferences) {
+  chrome.storage?.local
+    .get('installedVersion')
+    .then(r => {
+      if (r.installedVersion) useUIStore.getState().updatePreferences({ autoInsert: true, autoSubmit: true, isPushMode: true });
+    })
+    .catch(() => {});
+}
 
 // Sync theme from app.store's globalSettings if it changes there
 // This creates a two-way sync if app.store also updates its globalSettings.theme from ui.store.preferences.theme

@@ -13,7 +13,9 @@ export type AiPlatformId =
   | 'qwen'
   | 't3chat'
   | 'openrouter'
-  | 'zchat';
+  | 'zchat'
+  | 'claude'
+  | 'copilot';
 
 export interface AiPlatformDef {
   id: AiPlatformId;
@@ -27,7 +29,7 @@ export interface AiPlatformDef {
 export const AI_PLATFORMS: Record<AiPlatformId, AiPlatformDef> = {
   gemini: {
     id: 'gemini',
-    label: 'Google Gemini',
+    label: 'Gemini',
     newChatUrl: 'https://gemini.google.com/app',
     hostPatterns: ['gemini.google.com'],
   },
@@ -97,6 +99,18 @@ export const AI_PLATFORMS: Record<AiPlatformId, AiPlatformDef> = {
     newChatUrl: 'https://chat.z.ai/',
     hostPatterns: ['chat.z.ai'],
   },
+  claude: {
+    id: 'claude',
+    label: 'Claude',
+    newChatUrl: 'https://claude.ai/new',
+    hostPatterns: ['claude.ai'],
+  },
+  copilot: {
+    id: 'copilot',
+    label: 'GitHub Copilot',
+    newChatUrl: 'https://github.com/copilot',
+    hostPatterns: ['copilot.github.com'],
+  },
 };
 
 export interface BrowserBridgeSettings {
@@ -114,6 +128,10 @@ export interface BrowserBridgeSettings {
   browserToolsEnabled: boolean;
   /** Act tools (open/navigate/close/focus tabs) — off by default */
   browserControlEnabled: boolean;
+  /** Act tools need a real click on Allow each time, even with auto-run on. Read as `!== false`: older installs lack it */
+  askBeforeActing: boolean;
+  /** Run the read tools without a click. Read as `=== true`: older installs lack it */
+  autoRunReads: boolean;
   /** Hostnames the AI may never read or touch (suffix match) */
   domainDenylist: string[];
 }
@@ -134,6 +152,8 @@ export const BROWSER_BRIDGE_DEFAULTS: BrowserBridgeSettings = {
   autoSubmitCapture: false,
   browserToolsEnabled: true,
   browserControlEnabled: false,
+  askBeforeActing: true,
+  autoRunReads: false,
   domainDenylist: [],
 };
 

@@ -11,7 +11,7 @@ export interface EventMap {
   'app:settings-updated': { settings: Partial<GlobalSettings> };
 
   // Connection events
-  'connection:status-changed': { status: ConnectionStatus; error?: string };
+  'connection:status-changed': { status: ConnectionStatus; error?: string; notice?: string };
   'connection:attempt': { attempt: number; maxAttempts: number };
   'connection:heartbeat': { timestamp: number };
   'connection:error': { error: string; code?: string | number };

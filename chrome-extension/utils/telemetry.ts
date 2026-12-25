@@ -7,6 +7,7 @@
 import { browserBridgeStorage, telemetryStorage } from '@extension/storage';
 import { createLogger } from '@extension/shared/lib/logger';
 import * as core from './telemetry-core';
+import { getAccess } from './site-access';
 import type { DropCause, ErrorCode, Ev, FailReason, Feature, Props, State } from './telemetry-core';
 
 const logger = createLogger('Telemetry');
@@ -68,14 +69,31 @@ async function common(): Promise<Props> {
 
 async function uninstallParams(): Promise<Record<string, string>> {
   const c = await common();
-  return { i: await installId(), v: String(c.ext_version), b: String(c.browser), e: String(c.env) };
+  const m = (await load()).milestones;
+  const days = (await daysSinceInstall()).days_since_install;
+  return {
+    i: await installId(),
+    v: String(c.ext_version),
+    b: String(c.browser),
+    e: String(c.env),
+    // How far they got, so the uninstall reason can be read against it.
+    d: days === undefined ? 'unknown' : String(Math.min(Number(days), 60)),
+    c: m.mcp_first_connected ? '1' : '0',
+    t: m.activated ? '1' : '0',
+  };
 }
 
 /** Whole days since install, or {} when the install date is unknown (installs from before 0.7). */
 async function daysSinceInstall(): Promise<Props> {
   const { installDate } = await chrome.storage.local.get<{ installDate?: string }>('installDate');
   const t = installDate ? Date.parse(installDate) : NaN;
-  return Number.isNaN(t) ? {} : { days_since_install: Math.max(0, Math.floor((Date.now() - t) / 86_400_000)) };
+  return Number.isNaN(t)
+    ? {}
+    : {
+        days_since_install: Math.max(0, Math.floor((Date.now() - t) / 86_400_000)),
+        // Coarse install-to-now time: a connect within seconds of install, with no sidebar use, marks automated installs.
+        since_install: core.msBucket(Math.max(0, Date.now() - t)),
+      };
 }
 
 const load = async (): Promise<State> => ({
@@ -162,12 +180,13 @@ export const telemetry = {
     update((s, day) => core.oncePerDay(s, day, 'proxy_connected_day', { transport, tools_count: core.bucket(tools) })),
 
   /** Instructions inserted into a chat (chip or plain text). */
-  instructions: (where?: string) =>
+  instructions: (where?: string, auto = false) =>
     update(async (s, day) => {
       const site = core.site(where);
       return [
-        ...core.oncePerDay(s, day, 'instructions_day', { site }),
-        ...core.milestone(s, 'first_instructions', { site, ...(await daysSinceInstall()) }),
+        ...(auto ? core.bump(s, day, 'auto_instructions') : []),
+        ...core.oncePerDay(s, day, 'instructions_day', { site, auto }),
+        ...core.milestone(s, 'first_instructions', { site, auto, ...(await daysSinceInstall()) }),
       ];
     }),
 
@@ -180,12 +199,23 @@ export const telemetry = {
       return [...evs, ...core.milestone(s, 'first_card', { site, ...(await daysSinceInstall()) })];
     }),
 
+  /** The sidebar was shown on a chat site: one sidebar_day per UTC day. */
+  sidebarSeen: (where?: string) => update((s, day) => core.sidebarSeen(s, day, core.site(where))),
+
   /** A setup step was copied from the sidebar's setup help (proxy not running). */
   setupCopied: (where?: string) =>
     update(async (s, day) => [
       ...core.oncePerDay(s, day, 'setup_help_day', { site: core.site(where) }),
       ...core.milestone(s, 'setup_help_used', { site: core.site(where), ...(await daysSinceInstall()) }),
     ]),
+
+  /** A setup step, once per install each. Step names are fixed; no URLs or tool names. */
+  onboarding: (step: core.OnboardingStep) =>
+    update(async s => {
+      if (s.milestones[`onboarding_${step}`]) return [];
+      const { all, sites } = await getAccess();
+      return core.onboarding(s, step, { full_access: all, site_access: sites.length > 0, ...(await daysSinceInstall()) });
+    }),
 
   error: (code: ErrorCode, where?: string, reason?: FailReason, extra?: Props) =>
     update((s, day) => core.error(s, day, code, core.site(where), reason, extra)),
@@ -274,6 +304,9 @@ export const telemetry = {
         }),
       ),
 
+    /** A missed health ping was fixed by a silent reconnect, so the user never saw a drop. */
+    quietReconnect: () => update((s, day) => core.connCount(s, day, { quiet_reconnects: 1 })),
+
     /** The user pressed Reconnect or saved new server settings. */
     manualReconnect: () => update((s, day) => core.connCount(s, day, { manual_reconnects: 1 })),
   },
@@ -312,16 +345,19 @@ export const telemetry = {
   async tick(mcp: { connected: boolean; transport: string; tools: number }) {
     const hb = async (): Promise<Props> => {
       const bb = await browserBridgeStorage.get();
-      const fullAccess = await chrome.permissions.contains({ origins: ['<all_urls>'] });
+      const access = await getAccess();
       return {
         mcp_connected: mcp.connected,
         transport: mcp.transport,
         tools_count: core.bucket(mcp.tools),
         browser_tools_enabled: bb.browserToolsEnabled,
         browser_control_enabled: bb.browserControlEnabled,
-        full_access: fullAccess,
-        // What actually matters: the toggle is on AND the user granted access to all sites.
-        browser_tools_usable: bb.browserToolsEnabled && fullAccess,
+        full_access: access.all,
+        site_access: access.sites.length > 0,
+        ask_before_acting: bb.askBeforeActing !== false,
+        auto_run_reads: bb.autoRunReads === true,
+        // What actually matters: the toggle is on AND the user granted access to some site.
+        browser_tools_usable: bb.browserToolsEnabled && access.some,
         ...(await daysSinceInstall()),
       };
     };

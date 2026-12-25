@@ -105,7 +105,7 @@ class McpClient {
             logMessage(`[McpClient] Initial connection status: ${statusResponse.status} (isConnected: ${statusResponse.isConnected})`);
             // Cast status to ConnectionStatus type since background returns a string
             const connectionStatus = statusResponse.status as ConnectionStatus;
-            this.handleConnectionStatusChange(connectionStatus, undefined);
+            this.handleConnectionStatusChange(connectionStatus, (statusResponse as { error?: string }).error);
           }
         } catch (statusError) {
           logMessage(`[McpClient] Failed to get initial connection status: ${statusError instanceof Error ? statusError.message : String(statusError)}`);
@@ -174,7 +174,7 @@ class McpClient {
     contextBridge.onMessage('connection:status-changed', message => {
       try {
         // Extract status from the payload (should now be properly structured)
-        const { status, error, isConnected } = message.payload ?? {};
+        const { status, error, isConnected, notice } = message.payload ?? {};
         
         // Log the raw message for debugging
         logMessage(`[McpClient] Received connection status message: ${JSON.stringify(message)}`);
@@ -182,7 +182,7 @@ class McpClient {
         // Ensure we handle the status properly
         if (status) {
           logMessage(`[McpClient] Processing status: ${status}, error: ${error}, isConnected: ${isConnected}`);
-          this.handleConnectionStatusChange(status, error);
+          this.handleConnectionStatusChange(status, error, notice);
         } else {
           logMessage(`[McpClient] Warning: No status in connection message payload. Received: ${JSON.stringify(message)}`);
         }
@@ -249,7 +249,7 @@ class McpClient {
   /**
    * Handle connection status changes from background script
    */
-  private handleConnectionStatusChange(status: ConnectionStatus, error?: string): void {
+  private handleConnectionStatusChange(status: ConnectionStatus, error?: string, notice?: string): void {
     const store = useConnectionStore.getState();
 
     logMessage(`[McpClient] Connection status changed to: ${status}${error ? ` (${error})` : ''}`);
@@ -258,7 +258,7 @@ class McpClient {
       case 'connected':
         store.setConnected(Date.now());
         // Emit event for other components
-        eventBus.emit('connection:status-changed', { status, error: undefined });
+        eventBus.emit('connection:status-changed', { status, error: undefined, notice });
         logMessage(`[McpClient] Emitted connected status to event bus`);
         
         // Automatically fetch tools when connected
@@ -280,7 +280,9 @@ class McpClient {
         break;
       case 'disconnected':
       default:
-        store.setDisconnected(error);
+        // The background sends what to fix as "error"; keep the status "disconnected" so the setup help stays.
+        store.setLastError(error ?? null);
+        store.setDisconnected();
         eventBus.emit('connection:status-changed', { status: 'disconnected', error });
         logMessage(`[McpClient] Emitted disconnected status to event bus`);
     }
@@ -372,7 +374,12 @@ class McpClient {
   /**
    * Call a tool on the MCP server with enhanced error handling and validation
    */
-  async callTool(toolName: string, args: Record<string, unknown>): Promise<any> {
+  async callTool(
+    toolName: string,
+    args: Record<string, unknown>,
+    // userApproved: true only when the user really clicked. expectedLabels: what the card showed, by step.
+    options?: { userApproved?: boolean; expectedLabels?: Record<string, string> },
+  ): Promise<any> {
     if (!this.isInitialized) {
       throw new Error('McpClient not initialized');
     }
@@ -409,7 +416,13 @@ class McpClient {
       const result = await contextBridge.sendMessage(
         'background',
         'mcp:call-tool',
-        { toolName, args, adapterName }, // Pass adapter name to background
+        {
+          toolName,
+          args,
+          adapterName,
+          userApproved: options?.userApproved === true,
+          expectedLabels: options?.expectedLabels,
+        },
         { timeout: 30_000 }
       );
 
@@ -451,7 +464,8 @@ class McpClient {
       });
 
       // Check if this is a connection-related error
-      if (this.isConnectionError(errorMessage)) {
+      // Browser tools run inside the extension: their failures say nothing about the computer connection.
+      if (!toolName.startsWith('browser_') && this.isConnectionError(errorMessage)) {
         logMessage(`[McpClient] Tool call failed due to connection issue, updating connection status`);
         connectionStore.setDisconnected(`Tool call failed: ${errorMessage}`);
       }
@@ -598,7 +612,8 @@ class McpClient {
         }
       } else {
         const errorMsg = response?.error || 'Reconnect attempt failed';
-        connectionStore.setDisconnected(errorMsg);
+        connectionStore.setLastError(errorMsg);
+        connectionStore.setDisconnected();
         logMessage(`[McpClient] Force reconnect failed: ${errorMsg}`);
 
         // Emit disconnected event for other components
@@ -633,7 +648,7 @@ class McpClient {
       if (statusResponse) {
         logMessage(`[McpClient] Immediate connection status: ${statusResponse.status} (isConnected: ${statusResponse.isConnected})`);
         const connectionStatus = statusResponse.status as ConnectionStatus;
-        this.handleConnectionStatusChange(connectionStatus, undefined);
+        this.handleConnectionStatusChange(connectionStatus, (statusResponse as { error?: string }).error);
       }
     } catch (error) {
       const errorMessage = error instanceof Error ? error.message : String(error);

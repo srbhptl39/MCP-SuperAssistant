@@ -20,7 +20,7 @@ export const generateInstructionsJson = (
   customInstructionsEnabled?: boolean,
 ): string => {
   if (!tools || tools.length === 0) {
-    return '# No tools available\n\nConnect to the MCP server to see available tools.';
+    return '# No tools available\n\nTurn on browser help or connect your computer to see tools.';
   }
 
   // Start with a header

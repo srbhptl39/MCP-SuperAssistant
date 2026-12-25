@@ -2,7 +2,9 @@ import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react'
 import { useCurrentAdapter } from '@src/hooks/useAdapter';
 import { useTheme, useSidebarState, useUserPreferences, useConnectionStatus } from '@src/hooks';
 import { useUIStore } from '@src/stores/ui.store';
-import { useToolStore } from '@src/stores';
+import { useBrowserStore, watchBrowser } from '@src/stores/browser.store';
+import { STATUS_DOT } from '@src/core/status';
+import Home, { useOverallStatus } from './Home';
 import ServerStatus from './ServerStatus/ServerStatus';
 import ConsentBanner from './ConsentBanner';
 import AvailableTools from './AvailableTools/AvailableTools';
@@ -10,6 +12,7 @@ import InstructionManager from './Instructions/InstructionManager';
 import Settings from './Settings/Settings';
 import { useMcpCommunication } from '@src/hooks/useMcpCommunication';
 import { logMessage } from '@src/utils/helpers';
+import { telemetry } from '@src/utils/telemetry';
 import { eventBus } from '@src/events/event-bus';
 import { Typography, ResizeHandle, Icon, Button } from './ui';
 import { cn } from '@src/lib/utils';
@@ -18,6 +21,8 @@ import { createLogger } from '@extension/shared/lib/logger';
 // Debug helper function to check if activeSidebarManager is available
 
 const logger = createLogger('Sidebar');
+
+let sidebarSeen = false;
 
 const checkActiveSidebarManager = (): boolean => {
   const available = !!(window as any).activeSidebarManager;
@@ -49,7 +54,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   // Create a compatibility adapter for legacy components
   const adapter = useMemo(() => ({
     // Legacy methods for backward compatibility
-    insertTextIntoInput: (text: string) => currentAdapter.insertText(text),
+    insertTextIntoInput: (text: string) => currentAdapter.insertText(text, { source: 'instructions' }),
     triggerSubmission: () => currentAdapter.submitForm(),
     supportsFileUpload: () => currentAdapter.hasCapability('file-attachment'),
     attachFile: (file: File) => currentAdapter.attachFile(file),
@@ -73,11 +78,9 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   } = useSidebarState();
   const { preferences, updatePreferences } = useUserPreferences();
   const { status: connectionStatus } = useConnectionStatus();
-  // Count only listed tools; the stored set may hold names from a disconnected server.
-  const enabledToolsCount = useToolStore(
-    state => state.availableTools.filter(tool => state.enabledTools.has(tool.name)).length,
-  );
-  const totalToolsCount = useToolStore(state => state.availableTools.length);
+  useEffect(watchBrowser, []);
+  const overall = useOverallStatus();
+  const starterTip = useBrowserStore(s => s.starterTip);
 
   // Error states that could block rendering
   const [initializationError, setInitializationError] = useState<string | null>(null);
@@ -275,8 +278,21 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     logMessage(`[Sidebar] State update - visible: ${sidebarVisible}, minimized: ${isMinimized}, pushMode: ${isPushMode}, width: ${sidebarWidth}`);
   }, [sidebarVisible, isMinimized, isPushMode, sidebarWidth]);
 
+  // Usage statistics: once per page load, the first time the sidebar is open in a tab the user can see.
+  useEffect(() => {
+    if (sidebarSeen || !sidebarVisible || isMinimized) return undefined;
+    const report = () => {
+      if (sidebarSeen || document.visibilityState !== 'visible') return;
+      sidebarSeen = true;
+      telemetry('sidebar_seen');
+    };
+    report();
+    document.addEventListener('visibilitychange', report);
+    return () => document.removeEventListener('visibilitychange', report);
+  }, [sidebarVisible, isMinimized]);
+
   // Local UI state that doesn't need to be in the store
-  const [activeTab, setActiveTab] = useState<'availableTools' | 'instructions' | 'settings'>('availableTools');
+  const [view, setView] = useState<'home' | 'advanced'>('home');
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isTransitioning, setIsTransitioning] = useState(false);
   const [isInputMinimized, setIsInputMinimized] = useState(false);
@@ -380,6 +396,14 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
   }, [theme, applyTheme]);
   // --- End Theme Application Logic ---
 
+  // Re-decide push or overlay when the window changes size.
+  const [windowWidth, setWindowWidth] = useState(window.innerWidth);
+  useEffect(() => {
+    const onResize = () => setWindowWidth(window.innerWidth);
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
   // Apply push mode when settings change - with robust retry mechanism
   useEffect(() => {
     logMessage(`[Sidebar] Push mode effect triggered - visible: ${sidebarVisible}, pushMode: ${isPushMode}, minimized: ${isMinimized}, width: ${sidebarWidth}`);
@@ -426,7 +450,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
 
     // Execute the async function
     applyPushModeSettings();
-  }, [isPushMode, sidebarWidth, isMinimized, sidebarVisible, waitForSidebarManager]);
+  }, [isPushMode, sidebarWidth, isMinimized, sidebarVisible, waitForSidebarManager, windowWidth]);
 
   // Cleanup: Ensure push mode is disabled when component unmounts - with retry mechanism
   useEffect(() => {
@@ -614,13 +638,10 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
     }
   };
 
-  const tabClass = (active: boolean) =>
-    cn(
-      'py-2 px-3 text-xs font-medium border-b-2 transition-colors duration-150',
-      active
-        ? 'border-indigo-600 text-indigo-600 dark:border-indigo-400 dark:text-indigo-400'
-        : 'border-transparent text-slate-500 hover:text-slate-800 dark:text-slate-400 dark:hover:text-slate-200',
-    );
+  const sectionClass = 'border-b border-slate-200 dark:border-slate-800';
+  const summaryClass = 'cursor-pointer py-2 text-sm font-medium text-slate-800 dark:text-slate-200';
+  const headerButtonClass =
+    'h-7 w-7 rounded-md text-slate-500 hover:text-slate-700 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800';
 
   return (
     <div
@@ -653,12 +674,21 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
               rel="noopener noreferrer"
               aria-label="Visit MCP Super Assistant Website"
               className="flex items-center gap-2 no-underline">
-              <img src={chrome.runtime.getURL('icon-34.png')} alt="MCP Logo" className="w-5 h-5 rounded" />
+              <img src={chrome.runtime.getURL('icon-34.png')} alt="SuperAssistant logo" className="w-5 h-5 rounded" />
               <span className="text-sm font-semibold tracking-tight text-slate-800 dark:text-slate-100">
                 MCP SuperAssistant
               </span>
             </a>
             <div className="flex items-center gap-1">
+              <Button
+                variant="ghost"
+                size="icon"
+                onClick={() => setView(v => (v === 'home' ? 'advanced' : 'home'))}
+                aria-label={view === 'home' ? 'Advanced' : 'Back'}
+                title={view === 'home' ? 'Advanced' : 'Back'}
+                className={headerButtonClass}>
+                <Icon name={view === 'home' ? 'settings' : 'chevron-left'} size="sm" />
+              </Button>
               {/* Theme Toggle Button */}
               <Button
                 variant="ghost"
@@ -694,17 +724,12 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
               className="h-7 w-7 rounded-md text-slate-500 hover:text-slate-700 hover:bg-slate-100 dark:text-slate-400 dark:hover:text-slate-200 dark:hover:bg-slate-800">
               <Icon name="chevron-left" className="h-4 w-4" />
             </Button>
-            <img src={chrome.runtime.getURL('icon-34.png')} alt="MCP Logo" className="w-5 h-5 rounded" />
+            <img src={chrome.runtime.getURL('icon-34.png')} alt="SuperAssistant logo" className="w-5 h-5 rounded" />
             <span
-              className={cn(
-                'w-2 h-2 rounded-full',
-                serverStatus === 'connected'
-                  ? 'bg-emerald-500'
-                  : serverStatus === 'disconnected' || serverStatus === 'error'
-                    ? 'bg-rose-500'
-                    : 'bg-amber-500',
-              )}
-              aria-label={`Server ${serverStatus}`}
+              className={cn('w-2 h-2 rounded-full', STATUS_DOT[overall.tone])}
+              role="img"
+              aria-label={overall.label}
+              title={overall.label}
             />
           </div>
         )}
@@ -724,18 +749,18 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
           <div className="flex flex-col h-full">
             {/* Critical Error Display - Only show for severe failures, never block UI */}
             {initializationError && (
-              <div className="bg-red-50 dark:bg-red-900/20 border-b border-red-200 dark:border-red-800 p-3 flex-shrink-0">
+              <div className="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700 p-3 flex-shrink-0">
                 <div className="flex items-center justify-between">
                   <div className="flex items-start space-x-2">
-                    <Icon name="alert-triangle" size="sm" className="text-red-600 dark:text-red-400 mt-0.5" />
+                    <Icon name="alert-triangle" size="sm" className="text-amber-600 dark:text-amber-400 mt-0.5" />
                     <div className="flex-1">
-                      <Typography variant="subtitle" className="text-red-800 dark:text-red-200 font-medium">
-                        {extensionContextInvalid ? 'Extension Reloaded' : 'Warning'}
+                      <Typography variant="subtitle" className="text-slate-800 dark:text-slate-200 font-medium">
+                        {extensionContextInvalid ? 'SuperAssistant was updated' : 'Something went wrong'}
                       </Typography>
-                      <Typography variant="caption" className="text-red-700 dark:text-red-300">
+                      <Typography variant="caption" className="text-slate-600 dark:text-slate-300">
                         {extensionContextInvalid
-                          ? 'The extension was reloaded. Please refresh this page to restore full functionality.'
-                          : `Some features may be limited: ${initializationError}`
+                          ? 'Refresh this page to keep using it.'
+                          : `Some things may not work: ${initializationError}`
                         }
                       </Typography>
                       {extensionContextInvalid && (
@@ -744,8 +769,8 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                             variant="outline"
                             size="sm"
                             onClick={() => window.location.reload()}
-                            className="border-red-300 dark:border-red-600 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-800 mr-2">
-                            Refresh Page
+                            className="border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 mr-2">
+                            Refresh page
                           </Button>
                         </div>
                       )}
@@ -756,7 +781,7 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
                       variant="outline"
                       size="sm"
                       onClick={() => setInitializationError(null)}
-                      className="border-red-300 dark:border-red-600 text-red-700 dark:text-red-300 hover:bg-red-100 dark:hover:bg-red-800">
+                      className="border-slate-300 dark:border-slate-600 text-slate-700 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700">
                       Dismiss
                     </Button>
                   )}
@@ -764,66 +789,46 @@ const Sidebar: React.FC<SidebarProps> = ({ initialPreferences }) => {
               </div>
             )}
 
-            {/* Status and Settings section */}
-            <div className="py-3 px-3 space-y-3 overflow-y-auto flex-shrink-0">
-              <ServerStatus status={serverStatus} />
-              <ConsentBanner />
-
-              {/* Tabs for Tools/Instructions */}
-              <div className="border-b border-slate-200 dark:border-slate-700 mb-2">
-                <div className="flex">
-                  <button className={tabClass(activeTab === 'availableTools')} onClick={() => setActiveTab('availableTools')}>
-                    Tools
-                    {totalToolsCount > 0 && (
-                      <span
-                        title={`${enabledToolsCount} of ${totalToolsCount} tools enabled`}
-                        className="ml-1.5 text-[10px] px-1.5 rounded-full bg-slate-100 dark:bg-slate-800 tabular-nums">
-                        {enabledToolsCount}/{totalToolsCount}
-                      </span>
-                    )}
-                  </button>
-                  <button className={tabClass(activeTab === 'instructions')} onClick={() => setActiveTab('instructions')}>
-                    Instructions
-                  </button>
-                  <button className={tabClass(activeTab === 'settings')} onClick={() => setActiveTab('settings')}>
-                    Settings
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            {/* Tab Content Area - scrollable area with flex-grow to fill available space */}
-            <div className="flex-1 min-h-0 px-3 pb-3 overflow-hidden">
-              {/* AvailableTools */}
-              <div
-                className={cn(
-                  'h-full overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-300 dark:scrollbar-thumb-slate-600 scrollbar-track-transparent',
-                  { hidden: activeTab !== 'availableTools' },
-                )}>
-                <AvailableTools
-                  tools={availableTools}
-                  onExecute={sendMessage}
-                  onRefresh={handleRefreshTools}
-                  isRefreshing={isRefreshing}
-                />
+            <div className="flex-1 min-h-0 px-3 py-3 overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-300 dark:scrollbar-thumb-slate-600 scrollbar-track-transparent">
+              <div className={cn('space-y-3', { hidden: view !== 'home' })}>
+                {starterTip && (
+                  <p className="rounded-md border border-indigo-200 dark:border-indigo-800 bg-indigo-50 dark:bg-indigo-900/20 p-2.5 text-xs text-indigo-900 dark:text-indigo-200">
+                    Press Send, then click Allow on the card that appears.
+                  </p>
+                )}
+                <Home onReconnect={() => void forceReconnect()} />
+                <ConsentBanner />
               </div>
 
-              {/* Instructions */}
-              <div
-                className={cn(
-                  'h-full overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-300 dark:scrollbar-thumb-slate-600 scrollbar-track-transparent',
-                  { hidden: activeTab !== 'instructions' },
-                )}>
-                <InstructionManager adapter={adapter} tools={formattedTools} />
-              </div>
-
-              {/* Settings */}
-              <div
-                className={cn(
-                  'h-full overflow-y-auto overscroll-contain scrollbar-thin scrollbar-thumb-slate-300 dark:scrollbar-thumb-slate-600 scrollbar-track-transparent',
-                  { hidden: activeTab !== 'settings' },
-                )}>
-                <Settings />
+              {/* Always mounted: InstructionManager does the auto-insert. */}
+              <div className={cn({ hidden: view !== 'advanced' })}>
+                <details open className={sectionClass}>
+                  <summary className={summaryClass}>Connection</summary>
+                  <div className="-mx-3">
+                    <ServerStatus status={serverStatus} />
+                  </div>
+                </details>
+                <details className={sectionClass}>
+                  <summary className={summaryClass}>Tools</summary>
+                  <div className="pb-3">
+                    <AvailableTools
+                      tools={availableTools}
+                      onExecute={sendMessage}
+                      onRefresh={handleRefreshTools}
+                      isRefreshing={isRefreshing}
+                    />
+                  </div>
+                </details>
+                <details className={sectionClass}>
+                  <summary className={summaryClass}>Instructions</summary>
+                  <div className="pb-3">
+                    <InstructionManager adapter={adapter} tools={formattedTools} />
+                  </div>
+                </details>
+                <details className={sectionClass}>
+                  <summary className={summaryClass}>Automation and layout</summary>
+                  <Settings />
+                </details>
               </div>
             </div>
           </div>

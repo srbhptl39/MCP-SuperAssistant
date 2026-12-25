@@ -1,10 +1,14 @@
 import type React from 'react';
-import { useState, useEffect, useCallback, useMemo } from 'react';
+import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 // import { generateInstructions } from './instructionGenerator';
 import { generateInstructionsJson } from './instructionGeneratorJson';
 import { generateInstructionsCompact } from './instructionGeneratorCompact';
-import { useUserPreferences, useToolEnablement } from '../../../hooks';
+import { useUserPreferences, useToolEnablement, useMCPState, useConnectionStatus } from '../../../hooks';
+import { shouldAutoInsert, insertedThisVisit, markInserted } from '../../../core/auto-instructions';
+import { telemetry } from '../../../utils/telemetry';
 import { useToolStore } from '../../../stores/tool.store';
+import { useBrowserStore, hasBrowserAccess, watchBrowser } from '../../../stores/browser.store';
+import { runnableTools } from '../../../core/status';
 import { cn } from '@src/lib/utils';
 import { logMessage } from '@src/utils/helpers';
 import { createLogger } from '@extension/shared/lib/logger';
@@ -15,6 +19,7 @@ const logger = createLogger('InstructionManager');
 
 export const instructionsState = {
   instructions: '',
+  hasTools: false, // false while the text is the "no tools" placeholder
   updating: false, // Flag to prevent circular updates
   setInstructions: (newInstructions: string) => {
     // Don't update if the value hasn't changed
@@ -99,7 +104,7 @@ const ActionButton: React.FC<ActionButtonProps> = ({ onClick, disabled, loading,
   );
 };
 
-const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools }) => {
+const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools: allTools }) => {
   // Use Zustand hooks for user preferences and tool enablement
   const { preferences, updatePreferences } = useUserPreferences();
   const { enabledTools: enabledToolsSet, isToolEnabled } = useToolEnablement();
@@ -117,6 +122,16 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
   const [customInstructions, setCustomInstructions] = useState(preferences.customInstructions || '');
   const [customInstructionsEnabled, setCustomInstructionsEnabled] = useState(preferences.customInstructionsEnabled || false);
   const [isEditingCustom, setIsEditingCustom] = useState(false);
+
+  // Only tools that can run now are described to the AI.
+  const access = useBrowserStore(s => s.access);
+  const computerEverConnected = useBrowserStore(s => s.computerEverConnected);
+  const { isConnected } = useConnectionStatus();
+  const tools = useMemo(
+    () => runnableTools(allTools, { browserAccess: hasBrowserAccess(access), connected: isConnected }),
+    [allTools, access, isConnected],
+  );
+  useEffect(watchBrowser, []);
 
   // Memoize tools to prevent unnecessary regeneration - use deep comparison of tool data
   const toolsSignature = useMemo(() => {
@@ -172,6 +187,7 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     // Also runs with zero tools so the popover gets the "No tools available" text instead of loading forever
     logMessage(`[InstructionManager] Regenerating instructions based on ${enabledTools.length}/${tools.length} enabled tools`);
     setInstructions(currentInstructions);
+    instructionsState.hasTools = enabledTools.length > 0;
     // Force update global state to ensure sync
     instructionsState.setInstructions(currentInstructions);
 
@@ -214,7 +230,7 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     
     // Create a function to check for changes and update instructions
     const checkAndUpdateInstructions = () => {
-      if (tools.length > 0) {
+      if (allTools.length > 0) {
         const newInstructions = generateCurrentInstructions();
         if (newInstructions !== instructions) {
           logMessage('[InstructionManager] Detected tool enablement change, updating instructions');
@@ -230,7 +246,7 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
     return () => {
       clearInterval(timeoutId);
     };
-  }, [tools.length, generateCurrentInstructions, instructions]);
+  }, [allTools.length, generateCurrentInstructions, instructions]);
 
   // Update global state when local state changes - separate effect for reliability
   useEffect(() => {
@@ -275,6 +291,45 @@ const InstructionManager: React.FC<InstructionManagerProps> = ({ adapter, tools 
       setIsInserting(false);
     }
   }, [adapter, instructions]);
+
+  // Auto-insert: put the instructions into an empty chat box in a new chat, once per visit to that page.
+  const { mcpEnabled } = useMCPState();
+  const autoInsertOn = preferences.autoInsertInstructions ?? true;
+  const mountedAt = useRef(Date.now());
+  useEffect(() => {
+    if (!autoInsertOn || !mcpEnabled || enabledTools.length === 0) return undefined;
+    const isEmpty = (el: HTMLElement) =>
+      (el instanceof HTMLTextAreaElement ? el.value : (el.textContent ?? '')).trim() === '';
+    const check = (el: Element | null) => {
+      // ponytail: any focused textarea/contenteditable counts as the chat box; check against adapter selectors if a site has others
+      const box = el instanceof HTMLTextAreaElement || (el instanceof HTMLElement && el.isContentEditable) ? el : null;
+      if (!box) return;
+      // A computer that usually connects gets a moment to, so its tools are in the first message.
+      if (!isConnected && computerEverConnected !== false && Date.now() - mountedAt.current < 4000) return;
+      const go = shouldAutoInsert({
+        enabled: true,
+        ready: true,
+        pathname: location.pathname,
+        inputEmpty: isEmpty(box),
+        insertedThisVisit: insertedThisVisit(location.pathname),
+      });
+      if (!go) return;
+      markInserted(location.pathname);
+      logMessage('[InstructionManager] Auto-inserting instructions into a new chat');
+      // Not the `instructions` state: it is one render behind and may still say "No tools available".
+      adapter.insertTextIntoInput(currentInstructions);
+      telemetry('instructions', { auto: true });
+    };
+    const onFocus = (e: FocusEvent) => check(e.target as Element);
+    document.addEventListener('focusin', onFocus, true);
+    // A site that keeps the same focused box across "New chat" fires no focusin.
+    const timer = setInterval(() => check(document.activeElement), 1500);
+    check(document.activeElement);
+    return () => {
+      document.removeEventListener('focusin', onFocus, true);
+      clearInterval(timer);
+    };
+  }, [autoInsertOn, mcpEnabled, isConnected, computerEverConnected, enabledTools.length, currentInstructions, adapter]);
 
   const handleCopyToClipboard = useCallback(async () => {
     if (!instructions) return;

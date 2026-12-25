@@ -4,68 +4,127 @@
  * existing one or open a new one) → deliver via targeted message or a pending
  * queue that the content script drains once it's ready.
  */
-import { AI_PLATFORMS, browserBridgeStorage, platformForUrl } from '@extension/storage';
+import { AI_PLATFORMS, browserBridgeStorage, platformForUrl, type AiPlatformId } from '@extension/storage';
 import { createLogger } from '@extension/shared/lib/logger';
 import { extractReadableContent } from './extractor';
 import { telemetry } from '../../../utils/telemetry';
+import { isSignInPath, originPattern, OPTIONAL_CHAT_ORIGINS, syncGithubScript } from '../../../utils/site-access';
 
 const logger = createLogger('CaptureFlow');
 
 const CAPTURE_MAX_CHARS = 20000;
-const PENDING_TTL = 90_000;
+// Long enough to get through a sign-in on the way to the chat.
+const PENDING_TTL = 5 * 60_000;
 
-interface PendingCapture {
+export interface ChatPayload {
   text: string;
   autoSubmit: boolean;
-  ts: number;
+  /** 'capture' = a page sent by the user, 'starter' = the first message from the welcome page. */
+  kind: 'capture' | 'starter';
 }
 
-const pending = new Map<number, PendingCapture>();
+// In session storage: the worker can be stopped while the chat tab is still loading.
+const pendingKey = (tabId: number) => `pending:${tabId}`;
+type Pending = ChatPayload & { ts: number; platform: AiPlatformId };
+export const queueForTab = (tabId: number, platform: AiPlatformId, payload: ChatPayload) =>
+  chrome.storage.session.set({ [pendingKey(tabId)]: { ...payload, platform, ts: Date.now() } });
 
-/** Register the command listener. Call once at background startup. */
+/** The chat itself, not a sign-in page or another host on the way to it. */
+function isChatPage(url: string | undefined, platform: AiPlatformId): boolean {
+  const def = AI_PLATFORMS[platform];
+  try {
+    const { hostname, pathname } = new URL(url ?? '');
+    // newChatUrl too: Copilot lives on github.com, which is not in its hostPatterns.
+    const own = [...def.hostPatterns, new URL(def.newChatUrl).hostname];
+    return own.some(h => hostname === h || hostname.endsWith(`.${h}`)) && !isSignInPath(pathname);
+  } catch {
+    return false;
+  }
+}
+
+/** Register the command and toolbar icon listeners. Call once at background startup. */
 export function initCaptureFlow(): void {
   chrome.commands.onCommand.addListener(command => {
     if (command !== 'capture-page') return;
     handleCapture().catch(err => logger.error('[CaptureFlow] capture failed:', err));
   });
+  chrome.action.onClicked.addListener(tab => {
+    handleIconClick(tab).catch(err => logger.error('[CaptureFlow] icon click failed:', err));
+  });
 }
 
 /**
  * Handle a `browser-bridge:content-ready` message from a content script.
- * Delivers any queued capture for that tab, then drops it.
+ * Delivers any queued payload for that tab, then drops it.
  */
 export function handleContentReady(
   sender: chrome.runtime.MessageSender,
-  sendResponse: (response: { pending?: { text: string; autoSubmit: boolean } }) => void,
+  sendResponse: (response: { pending?: ChatPayload }) => void,
 ): void {
   const tabId = sender.tab?.id;
-  if (tabId != null) {
-    const payload = pending.get(tabId);
-    if (payload) {
-      pending.delete(tabId);
-      if (Date.now() - payload.ts < PENDING_TTL) {
-        sendResponse({ pending: { text: payload.text, autoSubmit: payload.autoSubmit } });
-        return;
-      }
-    }
-  }
-  sendResponse({});
+  (async () => {
+    if (tabId == null) return sendResponse({});
+    const key = pendingKey(tabId);
+    const stored = (await chrome.storage.session.get<Record<string, Pending>>(key))[key];
+    if (!stored) return sendResponse({});
+    const { ts, platform, ...payload } = stored;
+    const expired = Date.now() - ts >= PENDING_TTL;
+    // Not the chat yet: keep it for the next page load in this tab.
+    if (!expired && !isChatPage(sender.url, platform)) return sendResponse({});
+    await chrome.storage.session.remove(key);
+    sendResponse(expired ? {} : { pending: payload });
+  })().catch(err => {
+    logger.error('[CaptureFlow] content-ready failed:', err);
+    sendResponse({});
+  });
 }
 
-async function handleCapture(): Promise<void> {
-  const settings = await browserBridgeStorage.get();
-  const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!tab?.id || !tab.url) return;
-
-  let u: URL;
+/** A chat page the sidebar runs on (capturing it into itself makes no sense). */
+export function isAiSite(url: string): boolean {
+  if (platformForUrl(url)) return true;
   try {
-    u = new URL(tab.url);
+    const { hostname, pathname } = new URL(url);
+    const host = hostname.replace(/^www\./, '');
+    if (host === 'github.com') return pathname.startsWith('/copilot');
+    if (host === 'x.com' || host === 'twitter.com') return pathname.startsWith('/i/grok');
+    return host === 'kagi.com' && pathname.startsWith('/assistant');
   } catch {
-    return;
+    return false;
   }
-  if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
-  // Don't capture an AI platform tab into itself.
-  if (platformForUrl(tab.url)) return;
+}
+
+/** Toolbar icon: show the sidebar on a chat site, send any other web page, explain on browser pages. */
+async function handleIconClick(tab: chrome.tabs.Tab): Promise<void> {
+  const welcome = () => chrome.tabs.create({ url: chrome.runtime.getURL('options/index.html#welcome') });
+  if (!originPattern(tab.url)) return void (await welcome());
+  if (!isAiSite(tab.url!)) return handleCapture(tab);
+  if (new URL(tab.url!).hostname === 'github.com') return openCopilot(tab.id!);
+  try {
+    await chrome.tabs.sendMessage(tab.id!, { type: 'sidebar:show' });
+  } catch {
+    await welcome(); // no content script in this tab (it was open before the install)
+  }
+}
+
+/** GitHub access is asked for on the first click on Copilot. */
+async function openCopilot(tabId: number): Promise<void> {
+  // Must run before any await, or the browser no longer counts it as the user's click.
+  // Already granted: resolves true with no prompt.
+  if (!(await chrome.permissions.request({ origins: OPTIONAL_CHAT_ORIGINS }))) return;
+  try {
+    await chrome.tabs.sendMessage(tabId, { type: 'sidebar:show' });
+  } catch {
+    await syncGithubScript();
+    await chrome.tabs.reload(tabId); // loads the sidebar into this tab
+  }
+}
+
+async function handleCapture(clicked?: chrome.tabs.Tab): Promise<void> {
+  const settings = await browserBridgeStorage.get();
+  const tab = clicked ?? (await chrome.tabs.query({ active: true, currentWindow: true }))[0];
+  if (!tab?.id || !originPattern(tab.url)) return;
+  // Don't capture an AI chat tab into itself.
+  if (isAiSite(tab.url!)) return;
 
   let data;
   try {
@@ -98,6 +157,7 @@ async function routeToTarget(
   openBehavior: 'focus-existing' | 'always-new-tab',
 ): Promise<void> {
   const platform = AI_PLATFORMS[platformId];
+  const payload: ChatPayload = { text, autoSubmit, kind: 'capture' };
   const matchesPlatform = (url?: string): boolean => {
     if (!url) return false;
     try {
@@ -119,11 +179,11 @@ async function routeToTarget(
         try {
           await chrome.tabs.sendMessage(target.id, {
             type: 'browser-bridge:insert-capture',
-            payload: { text, autoSubmit },
+            payload,
           });
         } catch {
           // Content script not ready yet — queue for its content-ready ping.
-          pending.set(target.id, { text, autoSubmit, ts: Date.now() });
+          await queueForTab(target.id, platformId, payload);
         }
         return;
       }
@@ -131,5 +191,5 @@ async function routeToTarget(
   }
 
   const created = await chrome.tabs.create({ url: platform.newChatUrl });
-  if (created.id != null) pending.set(created.id, { text, autoSubmit, ts: Date.now() });
+  if (created.id != null) await queueForTab(created.id, platformId, payload);
 }

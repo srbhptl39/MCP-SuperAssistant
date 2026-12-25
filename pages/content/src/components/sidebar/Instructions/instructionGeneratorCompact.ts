@@ -1,6 +1,5 @@
 // pages/content/src/components/sidebar/Instructions/instructionGeneratorCompact.ts
 import { chatgptInstructions } from './website_specific_instruction/chatgpt';
-import { geminiInstructions } from './website_specific_instruction/gemini';
 
 /**
  * Token-efficient instruction generator (progressive discovery).
@@ -72,13 +71,27 @@ Example — fetch the schema, then call:
 `;
 };
 
+/**
+ * For sites where the notes go below the user's own message: the closing "request starts here" line
+ * would point at nothing, and the model answers as if nothing was asked.
+ * Gemini's wording was measured on signed-out Gemini (Dec 2026): anything softer than "do not answer
+ * yet, write the block, I will run it" gets "I don't have access to your tabs".
+ */
+export const pointToRequestAbove = (instructions: string, host: string): string =>
+  instructions.replace(
+    /(?:User|My actual) request starts here:\s*$/,
+    host === 'gemini.google.com'
+      ? 'Do not answer the message at the top yet. First write the block for the tool from the notes that fits it (for example browser_list_tabs for open tabs, if it is in the index). I will run it and paste the result here, then answer from that result. Only if the message has nothing to do with my tabs, web pages or these tools, answer it directly.'
+      : 'My request is at the top of this message, above these notes. Please answer it now, using the tools where they help.',
+  );
+
 export const generateInstructionsCompact = (
   tools: Array<{ name: string; schema: string; description: string }>,
   customInstructions?: string,
   customInstructionsEnabled?: boolean,
 ): string => {
   if (!tools || tools.length === 0) {
-    return '# No tools available\n\nConnect to the MCP server to see available tools.';
+    return '# No tools available\n\nTurn on browser help or connect your computer to see tools.';
   }
 
   const index = tools.map(tool => `- ${tool.name} — ${oneLiner(tool.description)}`).join('\n');
@@ -92,12 +105,28 @@ export const generateInstructionsCompact = (
   // way instructionGeneratorJson does it (host-based).
   const currentHost = window.location.hostname;
   let site = '';
-  if (currentHost.includes('gemini')) {
-    site += geminiInstructions;
-  }
   if (currentHost.includes('chatgpt')) {
     site += chatgptInstructions;
   }
+
+  // Only name browser tools in an example when they are listed: never advertise them before access.
+  const readExample = tools.some(t => t.name === 'browser_read_tab')
+    ? `Example — look up a schema, then call the tool:
+\`\`\`jsonl
+{"type": "function_call_start", "name": "get_tool_schema", "call_id": 1}
+{"type": "parameter", "key": "names", "value": ["browser_read_tab"]}
+{"type": "function_call_end", "call_id": 1}
+\`\`\`
+(wait for the <function_result> giving the schema, then:)
+\`\`\`jsonl
+{"type": "function_call_start", "name": "browser_read_tab", "call_id": 2}
+{"type": "description", "text": "read the article the user is viewing"}
+{"type": "parameter", "key": "tabId", "value": 42}
+{"type": "function_call_end", "call_id": 2}
+\`\`\`
+
+`
+    : '';
 
   // Everything from HOW TO CALL through RULES is identical across variants so the
   // format never forks; only the framing around it differs per host.
@@ -128,21 +157,7 @@ DISCOVERY (progressive — do this instead of guessing arguments)
 - tool_lookup: search the index by keyword when you don't know a tool's name.
 These two run instantly and locally; use them freely.
 
-Example — look up a schema, then call the tool:
-\`\`\`jsonl
-{"type": "function_call_start", "name": "get_tool_schema", "call_id": 1}
-{"type": "parameter", "key": "names", "value": ["browser_read_tab"]}
-{"type": "function_call_end", "call_id": 1}
-\`\`\`
-(wait for the <function_result> giving the schema, then:)
-\`\`\`jsonl
-{"type": "function_call_start", "name": "browser_read_tab", "call_id": 2}
-{"type": "description", "text": "read the article the user is viewing"}
-{"type": "parameter", "key": "tabId", "value": 42}
-{"type": "function_call_end", "call_id": 2}
-\`\`\`
-
-Example — search when you don't know the name:
+${readExample}Example — search when you don't know the name:
 \`\`\`jsonl
 {"type": "function_call_start", "name": "tool_lookup", "call_id": 1}
 {"type": "parameter", "key": "query", "value": "create issue"}

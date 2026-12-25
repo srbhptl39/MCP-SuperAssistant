@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useAdapterStore } from '../../stores/adapter.store';
+import { useBrowserStore, hasBrowserAccess, watchBrowser } from '../../stores/browser.store';
+import { canReadUrl } from '../../core/status';
 import { createLogger } from '@extension/shared/lib/logger';
 
 const logger = createLogger('TabPicker');
@@ -65,6 +67,8 @@ export const TabPicker: React.FC<TabPickerProps> = ({ theme, onDone, flyout }) =
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [hasAllUrls, setHasAllUrls] = useState(true);
+  const access = useBrowserStore(s => s.access);
+  useEffect(watchBrowser, []);
   const [senderTabId, setSenderTabId] = useState<number | undefined>();
   const [selected, setSelected] = useState<Set<number>>(new Set());
   const [attachPhase, setAttachPhase] = useState<AttachPhase>('idle');
@@ -102,7 +106,13 @@ export const TabPicker: React.FC<TabPickerProps> = ({ theme, onDone, flyout }) =
     });
   }, [focusTick]);
 
-  const selectableTabs = tabs.filter(t => t.tabId !== senderTabId);
+  // <all_urls>, a single allowed site, or one of the extension's own sites.
+  const patterns = [...(chrome.runtime.getManifest().host_permissions ?? []), ...(access?.sites ?? [])];
+  const canRead = (tab: TabInfo) => canReadUrl(tab.url, access?.all || hasAllUrls, patterns);
+  const noAccess = !hasAllUrls && !hasBrowserAccess(access);
+  const requestAccess = () => void chrome.runtime.sendMessage({ type: 'browser-bridge:request-access' });
+
+  const selectableTabs = tabs.filter(t => t.tabId !== senderTabId && canRead(t));
   const attaching = attachPhase !== 'idle' && attachPhase !== 'done';
 
   const toggle = useCallback(
@@ -122,7 +132,7 @@ export const TabPicker: React.FC<TabPickerProps> = ({ theme, onDone, flyout }) =
   const clearAll = () => setSelected(new Set());
 
   const handleAttach = async () => {
-    if (selected.size === 0 || !hasAllUrls || attaching) return;
+    if (selected.size === 0 || attaching) return;
     setFailures([]);
     setAttachSummary(null);
 
@@ -245,7 +255,7 @@ export const TabPicker: React.FC<TabPickerProps> = ({ theme, onDone, flyout }) =
         )}
       </div>
 
-      {!hasAllUrls && (
+      {noAccess && (
         <div
           style={{
             fontSize: 12,
@@ -262,7 +272,7 @@ export const TabPicker: React.FC<TabPickerProps> = ({ theme, onDone, flyout }) =
           <span>Allow browser access so SuperAssistant can read the tabs you attach.</span>
           <button
             style={{ ...secondaryBtnStyle, alignSelf: 'flex-start' }}
-            onClick={() => chrome.runtime.sendMessage({ type: 'browser-bridge:request-access' })}
+            onClick={requestAccess}
             type="button">
             Allow access
           </button>
@@ -303,24 +313,25 @@ export const TabPicker: React.FC<TabPickerProps> = ({ theme, onDone, flyout }) =
             {tabs.map(tab => {
               const isSender = tab.tabId === senderTabId;
               const isChecked = selected.has(tab.tabId);
+              const locked = !isSender && !canRead(tab);
               return (
                 <div
                   key={tab.tabId}
                   className="mcp-tab-row"
-                  onClick={() => toggle(tab.tabId)}
+                  onClick={() => !locked && toggle(tab.tabId)}
                   style={{
                     display: 'flex',
                     alignItems: 'center',
                     gap: 8,
                     padding: '8px 10px',
                     borderRadius: 6,
-                    cursor: isSender || attaching ? 'not-allowed' : 'pointer',
+                    cursor: isSender || locked || attaching ? 'not-allowed' : 'pointer',
                     opacity: isSender ? 0.55 : 1,
                   }}>
                   <input
                     type="checkbox"
                     checked={isChecked}
-                    disabled={isSender || attaching}
+                    disabled={isSender || locked || attaching}
                     onChange={() => toggle(tab.tabId)}
                     onClick={e => e.stopPropagation()}
                     style={{ flexShrink: 0 }}
@@ -359,6 +370,17 @@ export const TabPicker: React.FC<TabPickerProps> = ({ theme, onDone, flyout }) =
                       {domainOf(tab.url)}
                     </div>
                   </div>
+                  {locked && (
+                    <button
+                      style={{ ...secondaryBtnStyle, flexShrink: 0 }}
+                      onClick={e => {
+                        e.stopPropagation();
+                        requestAccess();
+                      }}
+                      type="button">
+                      Allow
+                    </button>
+                  )}
                 </div>
               );
             })}
@@ -400,11 +422,11 @@ export const TabPicker: React.FC<TabPickerProps> = ({ theme, onDone, flyout }) =
             border: flyout ? 'none' : `1px solid ${theme.borderColor}`,
             background: flyout ? theme.buttonBackgroundActive ?? theme.buttonBackground : theme.buttonBackground,
             color: flyout ? contrastText(theme.buttonBackgroundActive ?? theme.buttonBackground) : theme.primaryText,
-            cursor: selected.size === 0 || !hasAllUrls || attaching ? 'not-allowed' : 'pointer',
-            opacity: selected.size === 0 || !hasAllUrls || attaching ? 0.6 : 1,
+            cursor: selected.size === 0 || attaching ? 'not-allowed' : 'pointer',
+            opacity: selected.size === 0 || attaching ? 0.6 : 1,
           }}
           onClick={handleAttach}
-          disabled={selected.size === 0 || !hasAllUrls || attaching}
+          disabled={selected.size === 0 || attaching}
           type="button">
           {attachLabel}
         </button>
