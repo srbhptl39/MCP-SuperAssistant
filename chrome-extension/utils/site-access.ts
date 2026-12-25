@@ -71,10 +71,11 @@ export async function getAccess(): Promise<{ all: boolean; sites: string[]; some
   return { all, sites: extra.filter(o => o !== '<all_urls>' && parse(o)?.[2] !== '*'), some: all || extra.length > 0 };
 }
 
-/** Whether this page's own origin is granted. */
+/** Whether the user opened this page's site to browser help. Chat sites we run on count only with "all sites". */
 export async function canAccess(url: string | undefined): Promise<boolean> {
   const pattern = originPattern(url);
-  return !!pattern && chrome.permissions.contains({ origins: [pattern] });
+  if (!pattern || !(await chrome.permissions.contains({ origins: [pattern] }))) return false;
+  return userGranted([pattern]).length > 0 || chrome.permissions.contains({ origins: ['<all_urls>'] });
 }
 
 export const hasGithub = () => chrome.permissions.contains({ origins: ['https://github.com/*'] });
